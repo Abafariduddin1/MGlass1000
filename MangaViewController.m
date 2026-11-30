@@ -724,7 +724,7 @@ void MGPresentLibrary(UIWindow *window) {
         (void)action;
         NSString *pdfID=[self isKindOfClass:MangaPDFViewController.class] ? ((MangaPDFViewController *)self).pdfFileId : nil;
         NSArray *items=pdfID ? @[@{@"id":pdfID,@"type":@"pdf",@"name":self.title ?: @"PDF"}] : self.pages;
-        if (pdfID && self.resourceKey) items=@[@{@"id":self.pdfFileId,@"type":@"pdf",@"name":self.title ?: @"PDF",@"resourceKey":self.resourceKey}];
+        if (pdfID && self.resourceKey) items=@[@{@"id":pdfID,@"type":@"pdf",@"name":self.title ?: @"PDF",@"resourceKey":self.resourceKey}];
         [menu dismissViewControllerAnimated:YES completion:^{ MGChooseBookDownloads(self,items ?: @[]); }];
     }]];
     [menu addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
