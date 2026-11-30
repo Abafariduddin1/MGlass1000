@@ -89,7 +89,7 @@ static NSDictionary *MGChoice(NSString *key, NSString *title, NSArray *values, N
         MGChoice(@"epubFont", @"EPUB font", @[@"serif", @"sans"], @[@"Serif", @"System"])],
       @[@{@"key":@"adaptiveFit", @"title":@"Fit PDF artwork in adaptive view"}, @{@"key":@"cropMargins", @"title":@"Crop white image margins"}, @{@"key":@"grayscale", @"title":@"Grayscale manga"}, @{@"key":@"sharpen", @"title":@"Sharpen manga text"}, @{@"key":@"lowMemory", @"title":@"Lower reader memory"}, @{@"key":@"amoled", @"title":@"Pure black manga background"}],
       @[@{@"key":@"askBookmark", @"title":@"Ask to bookmark when leaving"},
-        MGChoice(@"dockPosition", @"Manga entry", @[@"besideCreate", @"floating"], @[@"Beside Create", @"Floating button"]),
+        MGChoice(@"dockPosition", @"Manga entry", @[@"besideCreate", @"floating"], @[@"M & S pill", @"Floating button"]),
         @{@"key":@"floatingFallback", @"title":@"Show fallback if dock unavailable"}]];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refresh:) name:MGSettingsDidChangeNotification object:nil];
     [self refresh:nil];
