@@ -1,5 +1,6 @@
 #import "MangaViewController.h"
 #import "MGCloudClient.h"
+#import "MGBookDownloads.h"
 #import "MGMusicViewController.h"
 #import "MGSongPlayer.h"
 #import "MGGlass.h"
@@ -133,6 +134,8 @@ void MGPresentLibrary(UIWindow *window) {
     if (self == self.navigationController.viewControllers.firstObject) self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closeLibrary)];
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"slider.horizontal.3"] style:UIBarButtonItemStylePlain target:self action:@selector(settings)];
     self.navigationItem.rightBarButtonItem.accessibilityLabel = @"MangaGlass settings";
+    UIBarButtonItem *download=[[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"arrow.down.circle"] style:UIBarButtonItemStylePlain target:self action:@selector(downloadBooks)];
+    download.accessibilityLabel=@"Download for offline"; self.navigationItem.rightBarButtonItems=@[self.navigationItem.rightBarButtonItem,download];
     self.toolbarItems = @[[[UIBarButtonItem alloc] initWithTitle:@"Bookmarks" style:UIBarButtonItemStylePlain target:self action:@selector(bookmarks)],
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
         [[UIBarButtonItem alloc] initWithTitle:@"My Songs" style:UIBarButtonItemStylePlain target:self action:@selector(mySongs)]];
@@ -175,10 +178,11 @@ void MGPresentLibrary(UIWindow *window) {
 }
 - (void)settingsChanged:(NSNotification *)notification { if (!MGIsAppearancePreference(notification.userInfo[@"key"])) return; MGInstallGlass(self.view); _status.textColor = [MGTextColor() colorWithAlphaComponent:.75]; MGStyleButton(_retry); [_collectionView reloadData]; }
 - (void)bookmarksChanged:(NSNotification *)notification { (void)notification; [_collectionView reloadData]; }
+- (void)downloadBooks { if (self.items.count) MGChooseBookDownloads(self,self.items); }
 - (void)mySongs {
     [self.navigationController pushViewController:[[MGMusicViewController alloc] initWithStyle:UITableViewStyleInsetGrouped] animated:YES];
 }
-- (void)closeLibrary { [MGSongPlayer.shared stop]; [self dismissViewControllerAnimated:YES completion:nil]; }
+- (void)closeLibrary { [self dismissViewControllerAnimated:YES completion:nil]; }
 - (void)settings { [self.navigationController pushViewController:[[MGSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped] animated:YES]; }
 - (void)bookmarks { [self.navigationController pushViewController:[[MGBookmarksViewController alloc] initWithStyle:UITableViewStyleInsetGrouped] animated:YES]; }
 - (void)resumeBookmark { MGOpenBookmark(self, [MGBookmarkStore all].firstObject); }
@@ -715,6 +719,12 @@ void MGPresentLibrary(UIWindow *window) {
     if (_provider.document) [menu addAction:[UIAlertAction actionWithTitle:_nativePDF ? @"Adaptive manga view" : @"Original PDF view" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { (void)action; [self toggleNativePDF]; }]];
     [menu addAction:[UIAlertAction actionWithTitle:@"Bookmarks" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         (void)action; if (self->_immersive) [self toggleImmersive]; [self.navigationController pushViewController:[[MGBookmarksViewController alloc] initWithStyle:UITableViewStyleInsetGrouped] animated:YES];
+    }]];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Download for offline" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        (void)action;
+        NSArray *items=self.pdfFileId ? @[@{@"id":self.pdfFileId,@"type":@"pdf",@"name":self.title ?: @"PDF"}] : self.pages;
+        if (self.pdfFileId && self.resourceKey) items=@[@{@"id":self.pdfFileId,@"type":@"pdf",@"name":self.title ?: @"PDF",@"resourceKey":self.resourceKey}];
+        [menu dismissViewControllerAnimated:YES completion:^{ MGChooseBookDownloads(self,items ?: @[]); }];
     }]];
     [menu addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     menu.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItems.firstObject; [self presentViewController:menu animated:YES completion:nil];
