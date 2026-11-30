@@ -722,8 +722,9 @@ void MGPresentLibrary(UIWindow *window) {
     }]];
     [menu addAction:[UIAlertAction actionWithTitle:@"Download for offline" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         (void)action;
-        NSArray *items=self.pdfFileId ? @[@{@"id":self.pdfFileId,@"type":@"pdf",@"name":self.title ?: @"PDF"}] : self.pages;
-        if (self.pdfFileId && self.resourceKey) items=@[@{@"id":self.pdfFileId,@"type":@"pdf",@"name":self.title ?: @"PDF",@"resourceKey":self.resourceKey}];
+        NSString *pdfID=[self isKindOfClass:MangaPDFViewController.class] ? ((MangaPDFViewController *)self).pdfFileId : nil;
+        NSArray *items=pdfID ? @[@{@"id":pdfID,@"type":@"pdf",@"name":self.title ?: @"PDF"}] : self.pages;
+        if (pdfID && self.resourceKey) items=@[@{@"id":self.pdfFileId,@"type":@"pdf",@"name":self.title ?: @"PDF",@"resourceKey":self.resourceKey}];
         [menu dismissViewControllerAnimated:YES completion:^{ MGChooseBookDownloads(self,items ?: @[]); }];
     }]];
     [menu addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
