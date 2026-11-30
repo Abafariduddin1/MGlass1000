@@ -9,4 +9,6 @@
                          completion:(void (^)(NSArray<NSDictionary *> *, NSError *))completion;
 - (NSURLSessionDownloadTask *)downloadFile:(NSString *)fileID resourceKey:(NSString *)resourceKey
                                      kind:(NSString *)kind completion:(void (^)(NSURL *, NSError *))completion;
+- (BOOL)isSavedBookItem:(NSDictionary *)item;
+- (NSURLSessionDownloadTask *)saveBookItem:(NSDictionary *)item completion:(void (^)(NSURL *, NSError *))completion;
 @end
