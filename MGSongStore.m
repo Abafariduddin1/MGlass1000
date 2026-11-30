@@ -90,6 +90,8 @@ static NSURL *MGMetadataURL(NSURL *folder) { return [folder URLByAppendingPathCo
         NSMutableDictionary *song = [@{@"id":identifier, @"file":file, @"title":title.length ? title : @"Untitled",
             @"artist":@"", @"album":@"", @"rate":@1, @"bass":@0} mutableCopy];
         if (details) {
+            song[@"captureTitle"]=details[@"title"] ?: @"";
+            song[@"captureArtist"]=details[@"artist"] ?: @"";
             for (NSString *key in @[@"captureKey", @"title", @"artist", @"album"]) if (details[key]) song[key] = details[key];
             if (![staging setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:error]) return nil;
         }
@@ -131,7 +133,7 @@ static NSURL *MGMetadataURL(NSURL *folder) { return [folder URLByAppendingPathCo
         NSURL *folder = [self folder:snapshot];
         if (!folder) error = MGSongError(@"Song identity is missing.");
         else [snapshot writeToURL:MGMetadataURL(folder) error:&error];
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
+        dispatch_async(dispatch_get_main_queue(), ^{ if (!error) [NSNotificationCenter.defaultCenter postNotificationName:@"MGSongLibraryEdited" object:nil]; completion(error); });
     });
 }
 - (void)remove:(NSDictionary *)song completion:(void (^)(NSError *))completion {
@@ -140,7 +142,7 @@ static NSURL *MGMetadataURL(NSURL *folder) { return [folder URLByAppendingPathCo
         NSURL *folder = [self folder:song];
         if (!folder) error = MGSongError(@"Song identity is missing.");
         else [NSFileManager.defaultManager removeItemAtURL:folder error:&error];
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
+        dispatch_async(dispatch_get_main_queue(), ^{ if (!error) [NSNotificationCenter.defaultCenter postNotificationName:@"MGSongLibraryEdited" object:nil]; completion(error); });
     });
 }
 @end
