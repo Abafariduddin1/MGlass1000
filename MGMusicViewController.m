@@ -21,7 +21,7 @@ static void MGMusicError(UIViewController *screen, NSString *message) {
     UILabel *_credits, *_rateLabel, *_bassLabel;
     UISlider *_rate, *_bass;
     UISegmentedControl *_presets;
-    UIButton *_play;
+    UIButton *_play, *_eq;
     NSUInteger _revision;
     NSDictionary *_saved;
 }
@@ -59,6 +59,8 @@ static void MGMusicError(UIViewController *screen, NSString *message) {
     _credits = [self label]; _credits.textColor = UIColor.secondaryLabelColor;
     _presets = [[UISegmentedControl alloc] initWithItems:@[@"Original", @"Sped up", @"Slowed", @"Bass +"]];
     [_presets addTarget:self action:@selector(presetChanged) forControlEvents:UIControlEventValueChanged]; [_stack addArrangedSubview:_presets];
+    _eq=[UIButton buttonWithType:UIButtonTypeSystem];
+    [self rebuildEQMenu]; [_stack addArrangedSubview:_eq];
     _rateLabel = [self label]; _rate = [self slider:@"Playback speed" minimum:.5 maximum:2];
     _bassLabel = [self label]; _bass = [self slider:@"Bass boost" minimum:0 maximum:12];
     _play = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -66,6 +68,24 @@ static void MGMusicError(UIViewController *screen, NSString *message) {
     [_play addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside]; [_stack addArrangedSubview:_play];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(playbackChanged:) name:MGSongPlaybackChanged object:nil];
     [self displaySong];
+}
+- (void)rebuildEQMenu {
+    NSArray *names=MGEQNames();
+    NSInteger selected=[self.song[@"eq"] integerValue];
+    if (selected<0 || (NSUInteger)selected>=names.count) selected=0;
+    [_eq setTitle:[@"EQ · " stringByAppendingString:names[selected]] forState:UIControlStateNormal];
+    _eq.showsMenuAsPrimaryAction=YES;
+    NSMutableArray *actions=[NSMutableArray array];
+    __weak typeof(self) weakSelf=self;
+    for (NSUInteger i=0;i<names.count;i++) {
+        UIAction *action=[UIAction actionWithTitle:names[i] image:nil identifier:nil handler:^(__unused UIAction *a){
+            typeof(self) owner=weakSelf; if (!owner) return;
+            NSMutableDictionary *song=[[owner currentEffects] mutableCopy];
+            song[@"eq"]=@(i); [owner saveSong:song]; [MGSongPlayer.shared apply:song]; [owner rebuildEQMenu];
+        }];
+        action.state=i==(NSUInteger)selected ? UIMenuElementStateOn : UIMenuElementStateOff; [actions addObject:action];
+    }
+    _eq.menu=[UIMenu menuWithTitle:@"Equalizer" children:actions];
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated]; [self.navigationController setToolbarHidden:YES animated:animated];
@@ -82,7 +102,7 @@ static void MGMusicError(UIViewController *screen, NSString *message) {
     for (NSString *key in @[@"artist", @"album"]) if ([self.song[key] length]) [credits addObject:self.song[key]];
     _credits.text = [credits componentsJoinedByString:@"  ·  "]; _credits.hidden = !credits.count;
     _rate.value = [self.song[@"rate"] floatValue]; _bass.value = [self.song[@"bass"] floatValue];
-    [self displayEffects]; [self playbackChanged:nil];
+    [self displayEffects]; [self rebuildEQMenu]; [self playbackChanged:nil];
 }
 - (void)displayEffects {
     _rateLabel.text = [NSString stringWithFormat:@"Speed   %.2f×", _rate.value];
@@ -126,6 +146,7 @@ static void MGMusicError(UIViewController *screen, NSString *message) {
     NSError *error = nil;
     if (![MGSongPlayer.shared toggle:self.song error:&error]) MGMusicError(self, error.localizedDescription ?: @"This song could not be played.");
 }
+- (void)closeEffects { [self dismissViewControllerAnimated:YES completion:nil]; }
 - (void)editDetails {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Song details" message:nil preferredStyle:UIAlertControllerStyleAlert];
     NSArray *keys = @[@"title", @"artist", @"album"];
@@ -148,6 +169,15 @@ static void MGMusicError(UIViewController *screen, NSString *message) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 @end
+
+void MGShowCurrentSongEffects(UIViewController *presenter) {
+    NSDictionary *song=MGSongPlayer.shared.currentSong;
+    if (!song || presenter.presentedViewController) return;
+    MGSongEditor *editor=[MGSongEditor new]; editor.song=song;
+    editor.navigationItem.leftBarButtonItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:editor action:@selector(closeEffects)];
+    UINavigationController *nav=[[UINavigationController alloc] initWithRootViewController:editor];
+    [presenter presentViewController:nav animated:YES completion:nil];
+}
 
 @interface MGCapturePanel : UIViewController
 @end
@@ -220,7 +250,8 @@ static void MGMusicError(UIViewController *screen, NSString *message) {
     _add = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(pick)];
     _add.accessibilityLabel = @"Import a song";
     UIBarButtonItem *record = [[UIBarButtonItem alloc] initWithTitle:@"Record" style:UIBarButtonItemStylePlain target:self action:@selector(recordPanel)];
-    self.navigationItem.rightBarButtonItems = @[_add, record];
+    UIBarButtonItem *queue=[[UIBarButtonItem alloc] initWithTitle:@"Play" style:UIBarButtonItemStylePlain target:self action:@selector(queueMenu:)];
+    self.navigationItem.rightBarButtonItems = @[_add, record, queue];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(captured:) name:MGCapturedSongSaved object:nil];
     _status = [UILabel new]; _status.textAlignment = NSTextAlignmentCenter; _status.numberOfLines = 0;
     _status.textColor = UIColor.secondaryLabelColor; self.tableView.backgroundView = _status;
@@ -255,6 +286,20 @@ static void MGMusicError(UIViewController *screen, NSString *message) {
     _needsReload = YES;
     MGSongEditor *editor = [MGSongEditor new]; editor.song = song;
     [self.navigationController pushViewController:editor animated:YES];
+}
+- (void)queueMenu:(UIBarButtonItem *)button {
+    if (!_songs.count || _busy) return;
+    UIAlertController *menu=[UIAlertController alertControllerWithTitle:@"My Songs" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSString *title in @[@"Play all",@"Shuffle"]) {
+        [menu addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+            NSError *error=nil;
+            if (![MGSongPlayer.shared playSongs:self->_songs shuffled:[title isEqual:@"Shuffle"] error:&error])
+                MGMusicError(self,error.localizedDescription ?: @"Could not open saved audio.");
+        }]];
+    }
+    [menu addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    menu.popoverPresentationController.barButtonItem=button;
+    [self presentViewController:menu animated:YES completion:nil];
 }
 - (void)recordPanel {
     [self.navigationController pushViewController:[MGCapturePanel new] animated:YES];
