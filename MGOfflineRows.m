@@ -5,12 +5,12 @@
 #import <objc/runtime.h>
 
 static char MGRowKey;
-static NSArray<NSDictionary *> *MGVisibleSavedSongs(UIView *cell, NSDictionary *start);
+static NSArray<NSDictionary *> *MGVisibleSavedSongs(UIView *cell, NSDictionary *start, BOOL entireWindow);
 static NSString *MGFold(NSString *text) {
     return [[text ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
 }
 
-@interface MGOfflineRowButton : UIButton
+@interface MGOfflineRowButton : UIButton <UIContextMenuInteractionDelegate>
 @property(nonatomic,copy) NSDictionary *song;
 @property(nonatomic,strong) UILabel *nameLabel, *artistLabel;
 @end
@@ -20,16 +20,30 @@ static NSString *MGFold(NSString *text) {
         _nameLabel=[UILabel new]; _artistLabel=[UILabel new];
         [self addSubview:_nameLabel]; [self addSubview:_artistLabel];
         [self addTarget:self action:@selector(playSong) forControlEvents:UIControlEventTouchUpInside];
+        [self addInteraction:[[UIContextMenuInteraction alloc] initWithDelegate:self]];
     } return self;
 }
 - (void)playSong {
     NSError *error=nil;
     MGSongPlayer *player=MGSongPlayer.shared;
     BOOL ok=[player.songID isEqual:self.song[@"id"]] ? [player toggle:self.song error:&error] :
-        [player playSongs:MGVisibleSavedSongs(self.superview,self.song) shuffled:NO error:&error];
+        [player playSongs:MGVisibleSavedSongs(self.superview,self.song,NO) shuffled:NO error:&error];
     if (!ok) {
         UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification,error.localizedDescription ?: @"Could not open saved audio");
     }
+}
+- (UIContextMenuConfiguration *)contextMenuInteraction:(UIContextMenuInteraction *)interaction
+                       configurationForMenuAtLocation:(CGPoint)location {
+    (void)interaction; (void)location;
+    NSArray *songs=MGVisibleSavedSongs(self.superview,self.song,YES);
+    if (!songs.count) return nil;
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
+        (void)suggested;
+        UIAction *shuffle=[UIAction actionWithTitle:@"Shuffle saved tracks on screen" image:[UIImage systemImageNamed:@"shuffle"] identifier:nil handler:^(__unused UIAction *action) {
+            [MGSongPlayer.shared playSongs:songs shuffled:YES error:NULL];
+        }];
+        return [UIMenu menuWithTitle:@"" children:@[shuffle]];
+    }];
 }
 @end
 
@@ -76,7 +90,7 @@ static NSString *MGFold(NSString *text) {
 - (void)changed:(NSNotification *)note { (void)note; [self loadSongs]; }
 @end
 
-static NSArray<NSDictionary *> *MGVisibleSavedSongs(UIView *cell, NSDictionary *start) {
+static NSArray<NSDictionary *> *MGVisibleSavedSongs(UIView *cell, NSDictionary *start, BOOL entireWindow) {
     UIView *list=cell.superview;
     while (list && ![list isKindOfClass:UITableView.class] && ![list isKindOfClass:UICollectionView.class]) list=list.superview;
     NSArray *visible=[list isKindOfClass:UITableView.class] ? ((UITableView *)list).visibleCells :
@@ -86,14 +100,15 @@ static NSArray<NSDictionary *> *MGVisibleSavedSongs(UIView *cell, NSDictionary *
         if (y1==y2) return NSOrderedSame;
         return y1<y2 ? NSOrderedAscending : NSOrderedDescending;
     }];
-    NSMutableArray *songs=[NSMutableArray arrayWithObject:start];
-    BOOL after=NO;
+    if (!start) return @[];
+    NSMutableArray *songs=entireWindow ? [NSMutableArray array] : [NSMutableArray arrayWithObject:start];
+    BOOL after=entireWindow;
     for (UIView *row in visible) {
-        if (row==cell) { after=YES; continue; }
+        if (row==cell) { after=YES; if (!entireWindow) continue; }
         MGOfflineRowButton *overlay=objc_getAssociatedObject(row,&MGRowKey);
         if (after && overlay.song && ![songs containsObject:overlay.song]) [songs addObject:overlay.song];
     }
-    return songs;
+    return songs.count ? songs : @[start];
 }
 
 void MGClearOfflineRow(UIView *cell) {
