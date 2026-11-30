@@ -12,7 +12,7 @@ cc -std=c11 -Wall -Wextra -Werror -pedantic MGCaptureRules.c tests/capture_rules
 python3 tests/archive_test.py
 if [[ "$(uname -s)" == 'Darwin' ]]; then
     cc -std=c11 -c MGCaptureRules.c -o "$test_dir/rules.o"
-    cc -fobjc-arc -Wall -Wextra -Werror MGTrackRecording.m tests/track_recording_test.m "$test_dir/rules.o" -framework Foundation -framework AVFoundation -framework CoreMedia -o "$test_dir/track_recording_test"
+    cc -fobjc-arc -Wall -Wextra -Werror MGTrackRecording.m tests/track_recording_test.m "$test_dir/rules.o" -framework Foundation -framework AVFoundation -framework CoreMedia -framework AudioToolbox -o "$test_dir/track_recording_test"
     "$test_dir/track_recording_test" "$test_dir/capture.caf"
     python3 - "$test_dir/source.wav" <<'PYWAV'
 import sys, wave

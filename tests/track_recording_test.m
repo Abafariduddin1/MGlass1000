@@ -7,6 +7,8 @@ static CMSampleBufferRef packet(int index, BOOL audible) {
     desc.mSampleRate = 8000;
     desc.mFormatID = kAudioFormatLinearPCM;
     desc.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+    BOOL bigEndian = index % 2 == 0;
+    if (bigEndian) desc.mFormatFlags |= kAudioFormatFlagIsBigEndian;
     desc.mBytesPerPacket = desc.mBytesPerFrame = 2;
     desc.mFramesPerPacket = desc.mChannelsPerFrame = 1;
     desc.mBitsPerChannel = 16;
@@ -14,7 +16,10 @@ static CMSampleBufferRef packet(int index, BOOL audible) {
     assert(CMAudioFormatDescriptionCreate(NULL, &desc, 0, NULL, 0, NULL, NULL, &format) == noErr);
     CMBlockBufferRef data = NULL;
     int16_t pcm[800];
-    for (int i = 0; i < 800; ++i) pcm[i] = audible ? (int16_t)(sin(i * 0.2) * 9000) : 0;
+    for (int i = 0; i < 800; ++i) {
+        int16_t value = audible ? (int16_t)(sin(i * 0.2) * 9000) : 0;
+        pcm[i] = bigEndian ? (int16_t)CFSwapInt16HostToBig((uint16_t)value) : value;
+    }
     assert(CMBlockBufferCreateWithMemoryBlock(NULL, NULL, sizeof(pcm), NULL, NULL, 0, sizeof(pcm), 0, &data) == noErr);
     assert(CMBlockBufferReplaceDataBytes(pcm, data, 0, sizeof(pcm)) == noErr);
     CMSampleBufferRef sample = NULL;
@@ -41,6 +46,12 @@ int main(int argc, const char *argv[]) {
         track.file = nil;
         AVAudioFile *file = [[AVAudioFile alloc] initForReading:track.url error:NULL];
         assert(file && file.length == 16000);
+        AVAudioPCMBuffer *pcm = [[AVAudioPCMBuffer alloc] initWithPCMFormat:file.processingFormat frameCapacity:16000];
+        assert([file readIntoBuffer:pcm error:NULL] && pcm.frameLength == 16000);
+        for (int i = 8000; i < 16000; i++) {
+            double expected = (int16_t)(sin((i % 800) * 0.2) * 9000) / 32768.0;
+            assert(fabs(pcm.floatChannelData[0][i] - expected) < 0.001);
+        }
         puts("Native PCM recording, silence detection, interrupted timestamps and CAF reopening passed.");
     }
     return 0;
