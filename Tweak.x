@@ -606,13 +606,13 @@ static NSArray *MGAddTrackEffects(NSArray *items, id identifier, NSString *title
 
 %group MGSpotifyDockHooks
 %hook MGSpotifyTabBarView
-- (void)layoutSubviews { %orig; MGRefreshDock(self.window); }
+- (void)layoutSubviews { %orig; MGRefreshDock(((UIView *)self).window); }
 %end
 %end
 
 %group MGSpotifyDockContainerHooks
 %hook MGSpotifyTabBarContainer
-- (void)viewDidLayoutSubviews { %orig; MGRefreshDock(self.view.window); }
+- (void)viewDidLayoutSubviews { %orig; MGRefreshDock(((UIViewController *)self).view.window); }
 %end
 %end
 
