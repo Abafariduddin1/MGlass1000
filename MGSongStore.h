@@ -12,3 +12,8 @@
 - (void)remove:(NSDictionary *)song completion:(void (^)(NSError *))completion;
 - (NSURL *)audioURL:(NSDictionary *)song;
 @end
+
+NSString *MGSpotifyTrackKey(id value);
+NSDictionary *MGTrackEffectsFor(NSString *track, NSString *title, NSString *artist);
+void MGSaveTrackEffects(NSString *track, NSDictionary *song);
+NSDictionary *MGFindCapturedTrack(NSArray<NSDictionary *> *songs, NSString *track, NSString *title, NSString *artist);

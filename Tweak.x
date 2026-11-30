@@ -6,6 +6,8 @@
 #import "MGOfflineRows.h"
 #import "MGSongPlayer.h"
 #import "MGMusicViewController.h"
+#import "MGSongStore.h"
+#import <objc/message.h>
 #include <math.h>
 
 @interface MGDockButton : UIButton
@@ -63,6 +65,7 @@ static void MGStylePill(UIVisualEffectView *surface, CGFloat radius) {
 #define MG_STRINGIFY_RAW(x) #x
 #define MG_STRINGIFY(x) MG_STRINGIFY_RAW(x)
 static char MGDockCoordinatorKey, MGHomeFooterKey;
+NSString *MGInstalledBuildDisplay(void) { return @"MangaGlass 3.4.2 · " @MG_STRINGIFY(MG_BUILD_SHA); }
 
 static void MGPlaceVersionFooter(UIScrollView *scroll) {
     UILabel *label=objc_getAssociatedObject(scroll,&MGHomeFooterKey);
@@ -72,7 +75,8 @@ static void MGPlaceVersionFooter(UIScrollView *scroll) {
 }
 static void MGMountVersionFooter(UIViewController *controller) {
     NSString *name=NSStringFromClass(controller.class).lowercaseString;
-    if (![name hasPrefix:@"spt"] || ![name containsString:@"home"]) return;
+    BOOL home=[name hasPrefix:@"spthome"] || [name containsString:@"home_funkispageimpl"] || [name containsString:@"home_evopageimpl"];
+    if (!home || !controller.isViewLoaded || !controller.view.window) return;
     NSMutableArray<UIView *> *views=[NSMutableArray arrayWithObject:controller.view];
     UIScrollView *best=nil;
     CGFloat area=0;
@@ -88,7 +92,7 @@ static void MGMountVersionFooter(UIViewController *controller) {
     }
     if (!best || objc_getAssociatedObject(best,&MGHomeFooterKey)) return;
     UILabel *label=[UILabel new];
-    label.text=@"MangaGlass 3.4.1 · " @MG_STRINGIFY(MG_BUILD_SHA);
+    label.text=MGInstalledBuildDisplay();
     label.font=[UIFont preferredFontForTextStyle:UIFontTextStyleCaption1]; label.textColor=UIColor.secondaryLabelColor;
     label.backgroundColor=MGBackgroundColor(); label.textAlignment=NSTextAlignmentCenter;
     objc_setAssociatedObject(best,&MGHomeFooterKey,label,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -272,6 +276,12 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
 }
 - (BOOL)placeInDock:(UIView *)dock {
     NSArray<MGDockEntry *> *entries=MGDockEntries(dock,self.window);
+    if (!entries.count && dock==self.concealedDock) {
+        BOOL usable=self.entries.count>0;
+        for (MGDockEntry *entry in self.entries)
+            if (!entry.controller && (!entry.control.window || ![entry.control isDescendantOfView:dock])) { usable=NO; break; }
+        if (usable) entries=self.entries;
+    }
     if (entries.count<2 || entries.count>5) return NO;
     NSUInteger create=[entries indexOfObjectPassingTest:^BOOL(MGDockEntry *entry,NSUInteger index,BOOL *stop) {
         (void)index; (void)stop; return [entry.role isEqual:@"create"];
@@ -323,7 +333,7 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     if (!self.menuShield || !anchor.window) return;
     CGRect safe=self.window.safeAreaLayoutGuide.layoutFrame;
     CGRect tab=[anchor convertRect:anchor.bounds toView:self.window];
-    CGFloat width=MIN(214,CGRectGetWidth(safe)-24), height=108;
+    CGFloat width=MIN(230,CGRectGetWidth(safe)-24), height=132;
     CGFloat x=MIN(CGRectGetMaxX(safe)-width-12,MAX(CGRectGetMinX(safe)+12,CGRectGetMidX(tab)-width/2));
     CGFloat y=MAX(CGRectGetMinY(safe)+8,CGRectGetMinY(tab)-height-10);
     self.menuShield.frame=self.window.bounds;
@@ -354,11 +364,19 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     dismiss.accessibilityLabel=@"Close Manga and My Songs menu"; dismiss.tintColor=MGTextColor();
     [dismiss addTarget:self action:@selector(closeMenu) forControlEvents:UIControlEventTouchUpInside];
     choices.translatesAutoresizingMaskIntoConstraints=NO; dismiss.translatesAutoresizingMaskIntoConstraints=NO;
+    UILabel *build=[UILabel new]; build.text=MGInstalledBuildDisplay();
+    build.font=[UIFont preferredFontForTextStyle:UIFontTextStyleCaption2];
+    build.textColor=MGTextColor(); build.textAlignment=NSTextAlignmentCenter;
+    build.adjustsFontSizeToFitWidth=YES; build.minimumScaleFactor=.75;
+    build.translatesAutoresizingMaskIntoConstraints=NO;
     [self.popup.contentView addSubview:choices]; [self.popup.contentView addSubview:dismiss];
+    [self.popup.contentView addSubview:build];
     UILayoutGuide *safe=self.popup.contentView.layoutMarginsGuide;
     [NSLayoutConstraint activateConstraints:@[
         [choices.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor], [choices.trailingAnchor constraintEqualToAnchor:dismiss.leadingAnchor],
-        [choices.topAnchor constraintEqualToAnchor:safe.topAnchor], [choices.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+        [choices.topAnchor constraintEqualToAnchor:safe.topAnchor], [choices.bottomAnchor constraintEqualToAnchor:build.topAnchor],
+        [build.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor], [build.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [build.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor], [build.heightAnchor constraintEqualToConstant:18],
         [dismiss.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor], [dismiss.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
         [dismiss.widthAnchor constraintEqualToConstant:44], [dismiss.heightAnchor constraintEqualToConstant:44]
     ]];
@@ -465,7 +483,7 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
 }
 - (void)hideCustomDock {
     self.cover.hidden=YES; self.playerSurface.hidden=YES; self.button.hidden=YES;
-    [self closeMenu]; [self restoreNativeDock];
+    [self closeMenu];
 }
 - (void)updateDock {
     UIWindow *window=self.window;
@@ -500,6 +518,110 @@ static void MGRefreshDock(UIWindow *window) {
     if (!coordinator) { coordinator=[MGDockCoordinator new]; coordinator.window=window; objc_setAssociatedObject(window,&MGDockCoordinatorKey,coordinator,OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
     [coordinator schedule];
 }
+static UIWindow *MGTrackWindow(UIView *source) {
+    if ([source isKindOfClass:UIView.class] && source.window) return source.window;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState!=UISceneActivationStateForegroundActive) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows)
+            if (window.isKeyWindow && window.windowLevel==UIWindowLevelNormal) return window;
+    }
+    return nil;
+}
+
+typedef struct { NSUInteger group, order; } MGMenuCategory;
+
+@interface MGTrackEffectsAction : NSObject
+@property(nonatomic,weak) UIWindow *window;
+@property(nonatomic,copy) NSString *track, *trackName, *artist;
+@end
+
+@implementation MGTrackEffectsAction
+- (NSString *)title { return @"MangaGlass Audio Effects"; }
+- (NSString *)identifier { return @"com.custom.mangaglass.track.effects"; }
+- (NSString *)accessibilityIdentifier { return self.identifier; }
+- (BOOL)isDisabled { return NO; }
+- (BOOL)shouldDismissContextMenuBeforePerformingAction { return YES; }
+- (UIImage *)iconImage { return [UIImage systemImageNamed:@"slider.horizontal.3"]; }
+- (NSInteger)style { return 0; }
+- (MGMenuCategory)category { return (MGMenuCategory){0,0}; }
+- (id)performAction {
+    __weak UIWindow *window=self.window ?: MGTrackWindow(nil);
+    NSString *track=self.track,*name=self.trackName,*artist=self.artist;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.32*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+        if (window) MGShowPlaylistTrackEffects(window,track,name,artist);
+    });
+    Class task=NSClassFromString(@"SPTask");
+    SEL completed=NSSelectorFromString(@"completedTask:");
+    return [task respondsToSelector:completed] ? ((id(*)(id,SEL,id))objc_msgSend)(task,completed,nil) : nil;
+}
+@end
+
+static NSArray *MGAddTrackEffects(NSArray *items, id identifier, NSString *title, NSArray *artists, UIView *sender, BOOL tasks) {
+    NSString *track=MGSpotifyTrackKey(identifier);
+    if (!track || ![title isKindOfClass:NSString.class] || !title.length || (items && ![items isKindOfClass:NSArray.class])) return items;
+    Protocol *protocol=objc_getProtocol("SPTContextMenuAction");
+    if (!protocol) return items;
+    if (!class_conformsToProtocol(MGTrackEffectsAction.class,protocol)) class_addProtocol(MGTrackEffectsAction.class,protocol);
+    SEL valueSelector=NSSelectorFromString(@"completedValue");
+    for (id existing in items) {
+        id action=tasks && [existing respondsToSelector:valueSelector] ? ((id(*)(id,SEL))objc_msgSend)(existing,valueSelector) : existing;
+        if ([action isKindOfClass:MGTrackEffectsAction.class]) return items;
+    }
+    NSMutableArray *names=[NSMutableArray array];
+    if ([artists isKindOfClass:NSArray.class]) for (id artist in artists) {
+        id name=[artist isKindOfClass:NSString.class] ? artist :
+            [artist respondsToSelector:@selector(name)] ? ((id(*)(id,SEL))objc_msgSend)(artist,@selector(name)) : nil;
+        if ([name isKindOfClass:NSString.class] && [name length]) [names addObject:name];
+    }
+    MGTrackEffectsAction *action=[MGTrackEffectsAction new];
+    action.track=track; action.trackName=title; action.artist=[names componentsJoinedByString:@", "]; action.window=MGTrackWindow(sender);
+    id entry=action;
+    if (tasks) {
+        Class task=NSClassFromString(@"SPTask");
+        SEL completed=NSSelectorFromString(@"completedTask:");
+        if (![task respondsToSelector:completed]) return items;
+        entry=((id(*)(id,SEL,id))objc_msgSend)(task,completed,action);
+    }
+    return entry ? [@[entry] arrayByAddingObjectsFromArray:items ?: @[]] : items;
+}
+
+%group MGTrackMenuFactoryHooks
+%hook SPTContextMenuPresenterFactoryImplementation
+- (id)contextMenuPresenterForTrackWithTrackURI:(id)uri trackName:(NSString *)title trackMetadata:(id)metadata playable:(BOOL)playable imageURL:(id)image artists:(NSArray *)artists albumName:(id)album albumURI:(id)albumURI viewURI:(id)viewURI contextSourceURI:(id)source metadataTitle:(id)subtitle logContext:(id)log senderView:(UIView *)sender options:(id)options actions:(NSArray *)actions {
+    return %orig(uri,title,metadata,playable,image,artists,album,albumURI,viewURI,source,subtitle,log,sender,options,MGAddTrackEffects(actions,uri,title,artists,sender,NO));
+}
+- (id)contextMenuPresenterForTrackWithTrackURL:(id)url trackName:(NSString *)title trackMetadata:(id)metadata playable:(BOOL)playable imageURL:(id)image artists:(NSArray *)artists albumName:(id)album albumURL:(id)albumURL viewURL:(id)viewURL contextSourceURL:(id)source formatListType:(id)format metadataTitle:(id)subtitle logContextIphone:(id)phone logContextIpad:(id)pad senderView:(UIView *)sender options:(id)options extraTasks:(NSArray *)tasks {
+    return %orig(url,title,metadata,playable,image,artists,album,albumURL,viewURL,source,format,subtitle,phone,pad,sender,options,MGAddTrackEffects(tasks,url,title,artists,sender,YES));
+}
+%end
+%end
+
+%group MGSwiftTrackMenuFactoryHooks
+%hook MGSwiftTrackMenuFactory
+- (id)contextMenuPresenterForTrackWithTrackURI:(id)uri trackName:(NSString *)title trackMetadata:(id)metadata playable:(BOOL)playable imageURL:(id)image artists:(NSArray *)artists albumName:(id)album albumURI:(id)albumURI viewURI:(id)viewURI contextSourceURI:(id)source metadataTitle:(id)subtitle logContext:(id)log senderView:(UIView *)sender options:(id)options actions:(NSArray *)actions {
+    return %orig(uri,title,metadata,playable,image,artists,album,albumURI,viewURI,source,subtitle,log,sender,options,MGAddTrackEffects(actions,uri,title,artists,sender,NO));
+}
+%end
+%end
+
+%group MGSpotifyDockHooks
+%hook MGSpotifyTabBarView
+- (void)layoutSubviews { %orig; MGRefreshDock(self.window); }
+%end
+%end
+
+%group MGSpotifyDockContainerHooks
+%hook MGSpotifyTabBarContainer
+- (void)viewDidLayoutSubviews { %orig; MGRefreshDock(self.view.window); }
+%end
+%end
+
+%group MGFunkisHomeHooks
+%hook MGFunkisHomeController
+- (void)viewDidLayoutSubviews { %orig; MGMountVersionFooter(self); }
+%end
+%end
+
 %group MangaGlassHooks
 %hook UIViewController
 - (void)viewDidAppear:(BOOL)animated {
@@ -590,6 +712,16 @@ static void MGRefreshDock(UIWindow *window) {
         NSString *bundle=[NSBundle mainBundle].bundleIdentifier.lowercaseString;
         if ([bundle containsString:@"spotify"] || NSClassFromString(@"SPTNowPlayingViewController")) {
             %init(MangaGlassHooks);
+            Class legacy=objc_getClass("SPTContextMenuPresenterFactoryImplementation");
+            if (legacy) { %init(MGTrackMenuFactoryHooks); }
+            Class menu=objc_getClass("_TtC37ContextMenu_PlatformLegacyAdapterImpl16PresenterFactory");
+            if (menu) { %init(MGSwiftTrackMenuFactoryHooks, MGSwiftTrackMenuFactory=menu); }
+            Class dock=objc_getClass("_TtC23NavigationUI_TabBarImpl10TabBarView");
+            if (dock) { %init(MGSpotifyDockHooks, MGSpotifyTabBarView=dock); }
+            Class container=objc_getClass("_TtC23NavigationUI_TabBarImpl15TabBarContainer");
+            if (container) { %init(MGSpotifyDockContainerHooks, MGSpotifyTabBarContainer=container); }
+            Class home=objc_getClass("_TtC19Home_FunkisPageImpl20FunkisViewController");
+            if (home) { %init(MGFunkisHomeHooks, MGFunkisHomeController=home); }
         }
     }
 }

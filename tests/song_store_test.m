@@ -77,7 +77,31 @@ int main(int argc, const char *argv[]) {
             });
             [NSFileManager.defaultManager removeItemAtURL:temp error:NULL];
         }
-        puts("Song import, editing, persistence, corruption handling and removal passed.");
+        NSString *first=@"spotify:track:0000000000000000000001", *second=@"spotify:track:0000000000000000000002";
+        NSURL *link=[NSURL URLWithString:@"https://open.spotify.com/track/0000000000000000000001?si=example"];
+        check([MGSpotifyTrackKey(link) isEqual:first] && !MGSpotifyTrackKey(@"spotify:playlist:0000000000000000000001"), @"track links normalize and playlist links are ignored");
+        MGSaveTrackEffects(first,@{@"title":@"Song", @"artist":@"Artist", @"rate":@1.25, @"bass":@6, @"eq":@1});
+        MGSaveTrackEffects(second,@{@"title":@"Song", @"artist":@"Artist", @"rate":@.75, @"bass":@1, @"eq":@8});
+        check([MGTrackEffectsFor(first,nil,nil)[@"eq"] isEqual:@1] &&
+              [MGTrackEffectsFor(second,nil,nil)[@"rate"] isEqual:@.75], @"track presets are independent even with identical metadata");
+        check(!MGTrackEffectsFor(nil,@"Song",@"Artist"), @"ambiguous metadata does not select a preset");
+        NSDictionary *capturedOne=@{@"captureKey":first,@"title":@"Song",@"artist":@"Artist"};
+        NSDictionary *capturedTwo=@{@"captureKey":@"legacy", @"title":@"Song",@"artist":@"Artist"};
+        check([MGFindCapturedTrack(@[capturedTwo,capturedOne],first,@"Song",@"Artist") isEqual:capturedOne],
+              @"exact Spotify identity wins over a legacy metadata match");
+        check(!MGFindCapturedTrack(@[capturedOne],second,@"Song",@"Artist"), @"a different identified edition is never used");
+        NSURL *trackFixture=[sandbox URLByAppendingPathComponent:@"spotify-track.wav"];
+        check([NSFileManager.defaultManager copyItemAtURL:source toURL:trackFixture error:NULL], @"stage Spotify track fixture");
+        await(^(void (^finish)(void)) {
+            [reopened importCapture:trackFixture details:@{@"captureKey":first,@"title":@"Song",@"artist":@"Artist"}
+                completion:^(NSDictionary *song, NSError *error) {
+                    check(!error && [song[@"rate"] isEqual:@1.25] && [song[@"bass"] isEqual:@6] && [song[@"eq"] isEqual:@1],
+                          @"a later recording inherits the saved effects for that track");
+                    finish();
+            }];
+        });
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:@"com.custom.mangaglass.trackEffects"];
+        puts("Song import and per-track effects persistence passed.");
     }
     return 0;
 }

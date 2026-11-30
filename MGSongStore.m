@@ -6,6 +6,64 @@ static NSError *MGSongError(NSString *message) {
 }
 static NSURL *MGMetadataURL(NSURL *folder) { return [folder URLByAppendingPathComponent:@"song.plist"]; }
 
+static NSString *const MGTrackEffectsDefaults = @"com.custom.mangaglass.trackEffects";
+
+NSString *MGSpotifyTrackKey(id value) {
+    if ([value isKindOfClass:NSURL.class]) value=[value absoluteString];
+    if (![value isKindOfClass:NSString.class]) return nil;
+    NSString *raw=value, *identifier=nil;
+    if ([raw hasPrefix:@"spotify:track:"]) identifier=[raw substringFromIndex:14];
+    else {
+        NSURLComponents *url=[NSURLComponents componentsWithString:raw];
+        if ([url.host.lowercaseString isEqual:@"open.spotify.com"] && [url.path hasPrefix:@"/track/"])
+            identifier=[url.path substringFromIndex:7];
+    }
+    NSCharacterSet *valid=[NSCharacterSet characterSetWithCharactersInString:@"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"];
+    if (identifier.length!=22 || [identifier rangeOfCharacterFromSet:valid.invertedSet].location!=NSNotFound) return nil;
+    return [@"spotify:track:" stringByAppendingString:identifier];
+}
+static BOOL MGMetadataMatches(NSString *left, NSString *right) {
+    if (!left.length || !right.length) return NO;
+    return [left compare:right options:NSCaseInsensitiveSearch|NSWidthInsensitiveSearch]==NSOrderedSame;
+}
+NSDictionary *MGTrackEffectsFor(NSString *track, NSString *title, NSString *artist) {
+    NSDictionary *all=[NSUserDefaults.standardUserDefaults dictionaryForKey:MGTrackEffectsDefaults];
+    NSString *identifier=MGSpotifyTrackKey(track);
+    if (identifier) return all[identifier];
+    NSDictionary *match=nil;
+    for (NSDictionary *entry in all.allValues) {
+        if (!MGMetadataMatches(entry[@"title"],title) || !MGMetadataMatches(entry[@"artist"],artist)) continue;
+        if (match) return nil;
+        match=entry;
+    }
+    return match;
+}
+void MGSaveTrackEffects(NSString *track, NSDictionary *song) {
+    NSString *identifier=MGSpotifyTrackKey(track);
+    if (!identifier) return;
+    NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+    NSMutableDictionary *all=[[defaults dictionaryForKey:MGTrackEffectsDefaults] mutableCopy] ?: [NSMutableDictionary dictionary];
+    all[identifier]=@{@"title":song[@"captureTitle"] ?: song[@"title"] ?: @"",
+        @"artist":song[@"captureArtist"] ?: song[@"artist"] ?: @"", @"rate":song[@"rate"] ?: @1,
+        @"bass":song[@"bass"] ?: @0, @"eq":song[@"eq"] ?: @0};
+    [defaults setObject:all forKey:MGTrackEffectsDefaults];
+}
+NSDictionary *MGFindCapturedTrack(NSArray<NSDictionary *> *songs, NSString *track, NSString *title, NSString *artist) {
+    NSString *identifier=MGSpotifyTrackKey(track);
+    NSDictionary *fallback=nil; BOOL ambiguous=NO;
+    for (NSDictionary *song in songs) {
+        NSString *captureKey=song[@"captureKey"];
+        if (!captureKey.length) continue;
+        NSString *captured=MGSpotifyTrackKey(captureKey);
+        if (identifier && [captured isEqual:identifier]) return song;
+        if (captured) continue;
+        if (!MGMetadataMatches(song[@"captureTitle"] ?: song[@"title"],title) ||
+            !MGMetadataMatches(song[@"captureArtist"] ?: song[@"artist"],artist)) continue;
+        ambiguous=fallback!=nil; fallback=song;
+    }
+    return ambiguous ? nil : fallback;
+}
+
 @implementation MGSongStore {
     NSURL *_directory;
     dispatch_queue_t _queue;
@@ -93,6 +151,8 @@ static NSURL *MGMetadataURL(NSURL *folder) { return [folder URLByAppendingPathCo
             song[@"captureTitle"]=details[@"title"] ?: @"";
             song[@"captureArtist"]=details[@"artist"] ?: @"";
             for (NSString *key in @[@"captureKey", @"title", @"artist", @"album"]) if (details[key]) song[key] = details[key];
+            NSDictionary *effects=MGTrackEffectsFor(details[@"captureKey"],details[@"title"],details[@"artist"]);
+            for (NSString *key in @[@"rate",@"bass",@"eq"]) if (effects[key]) song[key]=effects[key];
             if (![staging setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:error]) return nil;
         }
         if (driveID.length) song[@"driveID"] = driveID;

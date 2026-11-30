@@ -15,6 +15,7 @@ static void MGMusicError(UIViewController *screen, NSString *message) {
 
 @interface MGSongEditor : UIViewController
 @property(nonatomic, copy) NSDictionary *song;
+@property(nonatomic, copy) NSString *spotifyTrack;
 @end
 @implementation MGSongEditor {
     UIStackView *_stack;
@@ -43,7 +44,7 @@ static void MGMusicError(UIViewController *screen, NSString *message) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     _saved = self.song; self.view.backgroundColor = UIColor.systemBackgroundColor;
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Edit details" style:UIBarButtonItemStylePlain target:self action:@selector(editDetails)];
+    if (self.song[@"id"] && !self.spotifyTrack) self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Edit details" style:UIBarButtonItemStylePlain target:self action:@selector(editDetails)];
     UIScrollView *scroll = [UIScrollView new]; scroll.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:scroll];
     _stack = [UIStackView new]; _stack.axis = UILayoutConstraintAxisVertical;
@@ -65,7 +66,9 @@ static void MGMusicError(UIViewController *screen, NSString *message) {
     _bassLabel = [self label]; _bass = [self slider:@"Bass boost" minimum:0 maximum:12];
     _play = [UIButton buttonWithType:UIButtonTypeSystem];
     [_play.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
-    [_play addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside]; [_stack addArrangedSubview:_play];
+    [_play addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
+    if (self.song[@"id"]) [_stack addArrangedSubview:_play];
+    else { UILabel *hint=[self label]; hint.text=@"Saved for this track. Effects apply when MangaGlass plays its local copy."; hint.textColor=UIColor.secondaryLabelColor; }
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(playbackChanged:) name:MGSongPlaybackChanged object:nil];
     [self displaySong];
 }
@@ -112,8 +115,9 @@ static void MGMusicError(UIViewController *screen, NSString *message) {
 }
 - (void)saveSong:(NSDictionary *)song {
     self.song = song; NSUInteger revision = ++_revision;
+    if (!song[@"id"]) { MGSaveTrackEffects(self.spotifyTrack,song); _saved=song; return; }
     [MGSongStore.shared save:song completion:^(NSError *error) {
-        if (!error) { self->_saved = song; return; }
+        if (!error) { self->_saved = song; MGSaveTrackEffects(self.spotifyTrack,song); return; }
         if (self->_revision == revision) {
             self.song = self->_saved; [self displaySong]; [MGSongPlayer.shared apply:self.song];
             MGMusicError(self, error.localizedDescription);
@@ -170,13 +174,36 @@ static void MGMusicError(UIViewController *screen, NSString *message) {
 }
 @end
 
-void MGShowCurrentSongEffects(UIViewController *presenter) {
-    NSDictionary *song=MGSongPlayer.shared.currentSong;
-    if (!song || presenter.presentedViewController) return;
-    MGSongEditor *editor=[MGSongEditor new]; editor.song=song;
+static void MGPresentEffects(UIViewController *presenter, NSDictionary *song, NSString *track) {
+    if (!song || !presenter.viewIfLoaded.window || presenter.presentedViewController) return;
+    MGSongEditor *editor=[MGSongEditor new]; editor.song=song; editor.spotifyTrack=track;
     editor.navigationItem.leftBarButtonItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:editor action:@selector(closeEffects)];
     UINavigationController *nav=[[UINavigationController alloc] initWithRootViewController:editor];
     [presenter presentViewController:nav animated:YES completion:nil];
+}
+void MGShowCurrentSongEffects(UIViewController *presenter) {
+    MGPresentEffects(presenter,MGSongPlayer.shared.currentSong,nil);
+}
+void MGShowPlaylistTrackEffects(UIWindow *window, NSString *track, NSString *title, NSString *artist) {
+    [MGSongStore.shared list:^(NSArray<NSDictionary *> *songs,NSError *error) {
+        UIViewController *presenter=window.rootViewController;
+        while (presenter.presentedViewController && !presenter.presentedViewController.isBeingDismissed) presenter=presenter.presentedViewController;
+        if (error) { MGMusicError(presenter,error.localizedDescription); return; }
+        NSDictionary *song=MGFindCapturedTrack(songs,track,title,artist);
+        if (!song) {
+            NSMutableDictionary *settings=[@{@"title":title,@"artist":artist ?: @"",@"rate":@1,@"bass":@0,@"eq":@0} mutableCopy];
+            NSDictionary *stored=MGTrackEffectsFor(track,title,artist);
+            for (NSString *key in @[@"rate",@"bass",@"eq"]) if (stored[key]) settings[key]=stored[key];
+            song=settings;
+        }
+        id<UIViewControllerTransitionCoordinator> transition=presenter.transitionCoordinator;
+        if (transition && [transition animateAlongsideTransition:nil completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> context) {
+            UIViewController *top=window.rootViewController;
+            while (top.presentedViewController) top=top.presentedViewController;
+            MGPresentEffects(top,song,track);
+        }]) return;
+        MGPresentEffects(presenter,song,track);
+    }];
 }
 
 @interface MGCapturePanel : UIViewController
@@ -336,6 +363,9 @@ void MGShowCurrentSongEffects(UIViewController *presenter) {
         if (error || !url) { [owner setBusy:NO message:nil]; MGMusicError(owner, error.localizedDescription ?: @"Download failed."); return; }
         [owner importURL:url name:item[@"name"] driveID:item[@"id"]];
     }];
+}
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
+    (void)table; (void)section; return MGInstalledBuildDisplay();
 }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
     (void)table; (void)section; return (NSInteger)_songs.count;
