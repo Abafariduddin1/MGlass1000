@@ -3,6 +3,7 @@
 #import <AudioToolbox/AudioToolbox.h>
 #include <math.h>
 #include <string.h>
+#include <stdlib.h>
 
 static NSString *MGDescribePCM(const AudioStreamBasicDescription *d) {
     return [NSString stringWithFormat:@"%.0f Hz, %u ch, %u bit, %u bytes/frame, flags 0x%X",
@@ -59,16 +60,27 @@ static BOOL MGHasSignal(AVAudioPCMBuffer *pcm) {
     if (!pcm) { _failure = @"Could not allocate the audio buffer."; return; }
     pcm.frameLength = (AVAudioFrameCount)frames;
 
-    // Storage for both planes in the supported mono/stereo formats.
-    union { AudioBufferList list; unsigned char bytes[offsetof(AudioBufferList, mBuffers) + 2 * sizeof(AudioBuffer)]; } input;
+    const uint32_t flags = kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment;
+    size_t listSize = 0;
+    OSStatus status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sample, &listSize, NULL, 0,
+        NULL, NULL, flags, NULL);
+    if (status != noErr || listSize < sizeof(AudioBufferList)) {
+        _failure = [NSString stringWithFormat:@"PCM buffer sizing error %d (%@).", (int)status, MGDescribePCM(asbd)]; return;
+    }
+    AudioBufferList *input = malloc(listSize);
+    if (!input) { _failure = @"Could not allocate the input audio buffer list."; return; }
     CMBlockBufferRef retained = NULL;
-    OSStatus status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sample, NULL, &input.list,
-        sizeof(input), kCFAllocatorDefault, kCFAllocatorDefault, kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &retained);
+    status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sample, &listSize, input,
+        listSize, kCFAllocatorDefault, kCFAllocatorDefault, flags, &retained);
     if (status == noErr)
-        status = AudioConverterConvertComplexBuffer(_converter, (UInt32)frames, &input.list, pcm.mutableAudioBufferList);
+        status = AudioConverterConvertComplexBuffer(_converter, (UInt32)frames, input, pcm.mutableAudioBufferList);
+    else
+        _failure = [NSString stringWithFormat:@"PCM buffer extraction error %d (%@).", (int)status, MGDescribePCM(asbd)];
     if (retained) CFRelease(retained);
+    free(input);
     if (status != noErr) {
-        _failure = [NSString stringWithFormat:@"PCM buffer error %d (%@).", (int)status, MGDescribePCM(asbd)]; return;
+        if (!_failure) _failure = [NSString stringWithFormat:@"PCM conversion error %d (%@).", (int)status, MGDescribePCM(asbd)];
+        return;
     }
     NSError *error = nil;
     if (!_file) {
