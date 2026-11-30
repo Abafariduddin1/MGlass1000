@@ -4,3 +4,5 @@
 // When supplied, open (or import once) this Drive audio file.
 @property(nonatomic, copy) NSDictionary *driveItem;
 @end
+
+void MGShowCurrentSongEffects(UIViewController *presenter);
