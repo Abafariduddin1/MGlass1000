@@ -1,7 +1,7 @@
 name: Build MangaGlass Dylib
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, fix/pcm-capture]
   workflow_dispatch:
 permissions:
   contents: read
