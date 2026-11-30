@@ -1,7 +1,7 @@
 name: Build MangaGlass Dylib
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, ui/offline-dock]
   workflow_dispatch:
 permissions:
   contents: read
