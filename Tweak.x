@@ -3,6 +3,9 @@
 #import "MangaViewController.h"
 #import "MGGlass.h"
 #import "MGSettings.h"
+#import "MGOfflineRows.h"
+#import "MGSongPlayer.h"
+#import "MGMusicViewController.h"
 #include <math.h>
 
 // An owned tab bar routes each item to its original action. Spotify's tab views,
@@ -25,7 +28,44 @@
 @end
 @implementation MGDockEntry
 @end
-static char MGDockCoordinatorKey;
+#ifndef MG_BUILD_SHA
+#define MG_BUILD_SHA local
+#endif
+#define MG_STRINGIFY_RAW(x) #x
+#define MG_STRINGIFY(x) MG_STRINGIFY_RAW(x)
+static char MGDockCoordinatorKey, MGHomeFooterKey;
+
+static void MGPlaceVersionFooter(UIScrollView *scroll) {
+    UILabel *label=objc_getAssociatedObject(scroll,&MGHomeFooterKey);
+    if (!label || !scroll.contentSize.height) return;
+    CGFloat y=MAX(scroll.contentSize.height,scroll.bounds.size.height-scroll.adjustedContentInset.bottom-28);
+    label.frame=CGRectMake(8,y,MAX(0,scroll.bounds.size.width-16),28);
+}
+static void MGMountVersionFooter(UIViewController *controller) {
+    NSString *name=NSStringFromClass(controller.class).lowercaseString;
+    if (![name hasPrefix:@"spt"] || ![name containsString:@"home"]) return;
+    NSMutableArray<UIView *> *views=[NSMutableArray arrayWithObject:controller.view];
+    UIScrollView *best=nil;
+    CGFloat area=0;
+    for (NSUInteger i=0;i<views.count && i<160;i++) {
+        UIView *v=views[i];
+        if (v.isHidden) continue;
+        if ([v isKindOfClass:UIScrollView.class]) {
+            UIScrollView *scroll=(UIScrollView *)v;
+            CGFloat candidate=scroll.bounds.size.width*scroll.bounds.size.height;
+            if (scroll.bounds.size.height>260 && candidate>area) { area=candidate; best=scroll; }
+        }
+        [views addObjectsFromArray:v.subviews];
+    }
+    if (!best || objc_getAssociatedObject(best,&MGHomeFooterKey)) return;
+    UILabel *label=[UILabel new];
+    label.text=@"MangaGlass 3.4 · " @MG_STRINGIFY(MG_BUILD_SHA);
+    label.font=[UIFont preferredFontForTextStyle:UIFontTextStyleCaption1]; label.textColor=UIColor.secondaryLabelColor;
+    label.backgroundColor=MGBackgroundColor(); label.textAlignment=NSTextAlignmentCenter;
+    objc_setAssociatedObject(best,&MGHomeFooterKey,label,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIEdgeInsets inset=best.contentInset; inset.bottom+=32; best.contentInset=inset;
+    [best addSubview:label]; MGPlaceVersionFooter(best);
+}
 static BOOL MGSpotifyWindow(UIWindow *window) {
     if (!window.rootViewController) return NO;
     NSMutableArray *queue=[NSMutableArray arrayWithObject:window.rootViewController];
@@ -43,7 +83,10 @@ static BOOL MGSpotifyWindow(UIWindow *window) {
 @property (nonatomic, strong) MGTabDockView *cover;
 @property (nonatomic, strong) MGReplacementTabBar *bar;
 @property (nonatomic, copy) NSArray<MGDockEntry *> *entries;
-@property (nonatomic, strong) UIButton *button;
+@property (nonatomic, strong) UIButton *button, *menuButton;
+@property (nonatomic, strong) UIStackView *player;
+@property (nonatomic, strong) UIButton *pauseButton;
+@property (nonatomic, strong) UILabel *trackName;
 @property (nonatomic, strong) UIPanGestureRecognizer *pan;
 @property (nonatomic) BOOL queued, refreshing, appearanceDirty;
 @property (nonatomic) CGPoint floatingCenter;
@@ -151,7 +194,7 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
 - (instancetype)init {
     if ((self=[super init])) {
         self.appearanceDirty=YES;
-        for (NSString *name in @[MGSettingsDidChangeNotification,UIAccessibilityReduceTransparencyStatusDidChangeNotification,UIDeviceOrientationDidChangeNotification,UIApplicationDidBecomeActiveNotification,UIApplicationWillResignActiveNotification]) [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(changed:) name:name object:nil];
+        for (NSString *name in @[MGSettingsDidChangeNotification,UIAccessibilityReduceTransparencyStatusDidChangeNotification,UIDeviceOrientationDidChangeNotification,UIApplicationDidBecomeActiveNotification,UIApplicationWillResignActiveNotification,MGSongPlaybackChanged]) [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(changed:) name:name object:nil];
     } return self;
 }
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
@@ -178,7 +221,7 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     if (entries.count<2 || entries.count>5) return NO;
     NSUInteger create=NSNotFound;
     for (NSUInteger i=0; i<entries.count; i++) if ([entries[i].role isEqualToString:@"create"]) create=i;
-    if (create==NSNotFound || self.window.bounds.size.width/(entries.count+1)<52) return NO;
+    if (create==NSNotFound || self.window.bounds.size.width/entries.count<52) return NO;
     if (!self.cover) {
         self.cover=[MGTabDockView new]; self.bar=[MGReplacementTabBar new]; self.bar.delegate=self;
         [self.cover addSubview:self.bar]; [self.window addSubview:self.cover];
@@ -186,17 +229,96 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     if (![self matchesEntries:entries]) {
         self.entries=entries; NSMutableArray *items=[NSMutableArray array];
         for (NSUInteger i=0; i<entries.count; i++) {
+            if (i==create) { [items addObject:[[UITabBarItem alloc] initWithTitle:@"M & S" image:[UIImage systemImageNamed:@"books.vertical"] tag:-1]]; continue; }
             MGDockEntry *entry=entries[i]; UITabBarItem *item=[[UITabBarItem alloc] initWithTitle:entry.title image:entry.image selectedImage:entry.selectedImage]; item.tag=(NSInteger)i; [items addObject:item];
-            if (i==create) { UITabBarItem *manga=[[UITabBarItem alloc] initWithTitle:@"Manga" image:[UIImage systemImageNamed:@"book.closed"] tag:-1]; manga.accessibilityHint=@"Open books, video, audio and bookmarks."; [items addObject:manga]; }
         }
         [self.bar setItems:items animated:NO]; self.appearanceDirty=YES;
     }
     CGRect rect=[dock convertRect:dock.bounds toView:self.window]; CGFloat bottom=self.window.safeAreaInsets.bottom;
-    CGFloat top=MAX(CGRectGetMinY(rect),self.window.bounds.size.height-bottom-49);
-    CGRect frame=CGRectMake(rect.origin.x,top,rect.size.width,self.window.bounds.size.height-top);
-    if (!CGRectEqualToRect(self.cover.frame,frame)) { self.cover.frame=frame; self.bar.frame=self.cover.bounds; }
-    if (self.appearanceDirty) { self.cover.backgroundColor=MGBackgroundColor(); MGStyleBar(self.bar); self.appearanceDirty=NO; }
-    self.cover.hidden=NO; self.button.hidden=YES; [self syncSelection]; if (self.window.subviews.lastObject != self.cover) [self.window bringSubviewToFront:self.cover]; return YES;
+    CGFloat top=MAX(0,CGRectGetMinY(rect));
+    self.cover.frame=CGRectMake(0,top,self.window.bounds.size.width,self.window.bounds.size.height-top);
+    // Cover the whole native dock, including the strip above its safe-area controls.
+    // Keep its original controls available for routing selections.
+    self.cover.backgroundColor=[MGBackgroundColor() colorWithAlphaComponent:1];
+    CGFloat h=MIN(54,MAX(40,self.cover.bounds.size.height-bottom-4));
+    CGFloat w=MIN(460,self.cover.bounds.size.width-24);
+    self.bar.frame=CGRectMake((self.cover.bounds.size.width-w)/2,MAX(0,(self.cover.bounds.size.height-bottom-h)/2),w,h);
+    if (self.appearanceDirty) {
+        MGStyleBar(self.bar);
+        self.bar.layer.masksToBounds=YES; self.bar.layer.borderWidth=1;
+        self.bar.layer.borderColor=[MGAccentColor() colorWithAlphaComponent:.45].CGColor;
+        self.bar.itemPositioning=UITabBarItemPositioningFill;
+        self.appearanceDirty=NO;
+    }
+    self.bar.layer.cornerRadius=h/2;
+    if (!self.menuButton) {
+        self.menuButton=[UIButton buttonWithType:UIButtonTypeCustom];
+        self.menuButton.accessibilityLabel=@"Manga and My Songs";
+        __weak typeof(self) weakSelf=self;
+        UIAction *books=[UIAction actionWithTitle:@"Manga" image:[UIImage systemImageNamed:@"book"] identifier:nil handler:^(__unused UIAction *action){ MGPresentLibrary(weakSelf.window); }];
+        UIAction *songs=[UIAction actionWithTitle:@"My Songs" image:[UIImage systemImageNamed:@"music.note.list"] identifier:nil handler:^(__unused UIAction *action){
+            UIViewController *root=weakSelf.window.rootViewController;
+            if (!root || root.presentedViewController) return;
+            MGMusicViewController *music=[[MGMusicViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+            UINavigationController *nav=[[UINavigationController alloc] initWithRootViewController:music];
+            nav.modalPresentationStyle=UIModalPresentationPageSheet;
+            [root presentViewController:nav animated:YES completion:nil];
+        }];
+        self.menuButton.menu=[UIMenu menuWithTitle:@"" children:@[books,songs]];
+        self.menuButton.showsMenuAsPrimaryAction=YES;
+        [self.cover addSubview:self.menuButton];
+    }
+    CGFloat slot=w/entries.count;
+    NSUInteger visualIndex=self.bar.effectiveUserInterfaceLayoutDirection==UIUserInterfaceLayoutDirectionRightToLeft ? entries.count-1-create : create;
+    self.menuButton.frame=CGRectMake(self.bar.frame.origin.x+slot*visualIndex,self.bar.frame.origin.y,slot,h);
+    self.cover.hidden=NO; self.button.hidden=YES;
+    [self syncSelection];
+    if (self.window.subviews.lastObject != self.cover) [self.window bringSubviewToFront:self.cover];
+    [self updatePlayerAbove:top];
+    return YES;
+}
+- (UIButton *)playerButton:(NSString *)icon label:(NSString *)label action:(SEL)action {
+    UIButton *button=[UIButton buttonWithType:UIButtonTypeSystem];
+    [button setImage:[UIImage systemImageNamed:icon] forState:UIControlStateNormal];
+    button.accessibilityLabel=label; [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [button.widthAnchor constraintEqualToConstant:39].active=YES; return button;
+}
+- (void)updatePlayerAbove:(CGFloat)top {
+    NSDictionary *song=MGSongPlayer.shared.currentSong;
+    self.player.hidden=!song;
+    if (!song) return;
+    if (!self.player) {
+        self.trackName=[UILabel new]; self.trackName.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+        [self.trackName setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+        self.pauseButton=[self playerButton:@"pause.fill" label:@"Pause" action:@selector(toggleSong)];
+        self.player=[[UIStackView alloc] initWithArrangedSubviews:@[self.trackName,[self playerButton:@"backward.end.fill" label:@"Previous" action:@selector(previousSong)],self.pauseButton,[self playerButton:@"forward.end.fill" label:@"Next" action:@selector(nextSong)],[self playerButton:@"ellipsis" label:@"Audio effects and repeat" action:@selector(songMenu:)] ]];
+        self.player.layoutMarginsRelativeArrangement=YES; self.player.layoutMargins=UIEdgeInsetsMake(0,12,0,4);
+        self.player.layer.cornerRadius=22; self.player.clipsToBounds=YES; [self.window addSubview:self.player];
+    }
+    self.trackName.text=song[@"title"]; self.trackName.textColor=MGTextColor();
+    BOOL playing=MGSongPlayer.shared.playing;
+    [self.pauseButton setImage:[UIImage systemImageNamed:playing ? @"pause.fill" : @"play.fill"] forState:UIControlStateNormal];
+    self.pauseButton.accessibilityLabel=playing ? @"Pause" : @"Play";
+    self.player.backgroundColor=[MGBackgroundColor() colorWithAlphaComponent:1];
+    self.player.frame=CGRectMake(CGRectGetMinX(self.bar.frame),top-46,CGRectGetWidth(self.bar.frame),44);
+    if (self.window.subviews.lastObject!=self.player) [self.window bringSubviewToFront:self.player];
+}
+- (void)toggleSong { [MGSongPlayer.shared toggle:MGSongPlayer.shared.currentSong error:NULL]; }
+- (void)previousSong { [MGSongPlayer.shared advance:-1 error:NULL]; }
+- (void)nextSong { [MGSongPlayer.shared advance:1 error:NULL]; }
+- (void)songMenu:(UIButton *)button {
+    UIViewController *root=self.window.rootViewController;
+    if (!root || root.presentedViewController) return;
+    UIAlertController *menu=[UIAlertController alertControllerWithTitle:@"My Songs" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Audio effects" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a){
+        [menu dismissViewControllerAnimated:YES completion:^{ MGShowCurrentSongEffects(root); }];
+    }]];
+    NSString *repeat=MGSongPlayer.shared.repeat ? @"Turn repeat off" : @"Repeat queue";
+    [menu addAction:[UIAlertAction actionWithTitle:repeat style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a){ MGSongPlayer.shared.repeat=!MGSongPlayer.shared.repeat; }]];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Stop playback" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *a){ [MGSongPlayer.shared stop]; }]];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    menu.popoverPresentationController.sourceView=button; menu.popoverPresentationController.sourceRect=button.bounds;
+    [root presentViewController:menu animated:YES completion:nil];
 }
 - (void)syncSelection {
     NSInteger selected=-1;
@@ -210,7 +332,7 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
 }
 - (void)tabBar:(UITabBar *)tabBar didSelectItem:(UITabBarItem *)item {
     (void)tabBar;
-    if (item.tag==-1) { [self syncSelection]; MGPresentLibrary(self.window); self.cover.hidden=YES; return; }
+    if (item.tag==-1) { [self syncSelection]; return; }
     if (item.tag<0 || (NSUInteger)item.tag>=self.entries.count) return;
     MGDockEntry *entry=self.entries[(NSUInteger)item.tag];
     if (entry.controller) {
@@ -231,13 +353,13 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
 }
 - (void)updateDock {
     UIWindow *window=self.window;
-    if (!window || !window.isKeyWindow || window.windowLevel!=UIWindowLevelNormal || UIApplication.sharedApplication.applicationState!=UIApplicationStateActive) { self.cover.hidden=YES; self.button.hidden=YES; return; }
-    if (window.rootViewController.presentedViewController || !MGSpotifyWindow(window)) { self.cover.hidden=YES; self.button.hidden=YES; return; }
+    if (!window || !window.isKeyWindow || window.windowLevel!=UIWindowLevelNormal || UIApplication.sharedApplication.applicationState!=UIApplicationStateActive) { self.cover.hidden=YES; self.player.hidden=YES; self.button.hidden=YES; return; }
+    if (window.rootViewController.presentedViewController || !MGSpotifyWindow(window)) { self.cover.hidden=YES; self.player.hidden=YES; self.button.hidden=YES; return; }
     BOOL besideCreate = [[[MGSettings shared] text:@"dockPosition"] isEqualToString:@"besideCreate"];
     UIView *dock = besideCreate ? MGFindDock(window) : nil;
     if (dock!=self.dock) { self.dock=dock; self.entries=nil; self.lastActivated=nil; }
     if (dock && [self placeInDock:dock]) return;
-    self.cover.hidden=YES;
+    self.cover.hidden=YES; self.player.hidden=YES;
     if (![[MGSettings shared] flag:@"floatingFallback"] && ![[[MGSettings shared] text:@"dockPosition"] isEqualToString:@"floating"]) { self.button.hidden=YES; return; }
     if (!self.button) {
         self.button=[UIButton buttonWithType:UIButtonTypeSystem]; [self.button setTitle:@"Manga" forState:UIControlStateNormal]; [self.button setImage:[UIImage systemImageNamed:@"book.closed"] forState:UIControlStateNormal];
@@ -250,7 +372,7 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     self.floatingCenter=CGPointMake(MIN(CGRectGetMaxX(safe)-56,MAX(CGRectGetMinX(safe)+56,self.floatingCenter.x)),MIN(CGRectGetMaxY(safe)-22,MAX(CGRectGetMinY(safe)+22,self.floatingCenter.y)));
     self.button.frame=CGRectMake(self.floatingCenter.x-52,self.floatingCenter.y-22,104,44); if (window.subviews.lastObject != self.button) [window bringSubviewToFront:self.button];
 }
-- (void)open { MGPresentLibrary(self.window); self.button.hidden=YES; self.cover.hidden=YES; }
+- (void)open { MGPresentLibrary(self.window); self.button.hidden=YES; self.cover.hidden=YES; self.player.hidden=YES; }
 - (void)drag:(UIPanGestureRecognizer *)gesture { CGPoint delta=[gesture translationInView:self.window]; self.floatingCenter=CGPointMake(self.button.center.x+delta.x,self.button.center.y+delta.y); [gesture setTranslation:CGPointZero inView:self.window]; [self refresh]; }
 @end
 static void MGRefreshDock(UIWindow *window) {
@@ -264,8 +386,12 @@ static void MGRefreshDock(UIWindow *window) {
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     MGStyleHostController(self);
+    MGMountVersionFooter(self);
     MGRefreshDock(self.view.window);
 }
+%end
+%hook UIScrollView
+- (void)layoutSubviews { %orig; MGPlaceVersionFooter(self); }
 %end
 %hook UINavigationBar
 - (void)didMoveToWindow {
@@ -314,12 +440,16 @@ static void MGRefreshDock(UIWindow *window) {
 }
 %end
 %hook UITableViewCell
+- (void)layoutSubviews { %orig; MGUpdateOfflineRow(self); }
+- (void)prepareForReuse { MGClearOfflineRow(self); %orig; }
 - (void)didMoveToWindow {
     %orig;
     MGStyleHostListSurface(self);
 }
 %end
 %hook UICollectionViewCell
+- (void)layoutSubviews { %orig; MGUpdateOfflineRow(self); }
+- (void)prepareForReuse { MGClearOfflineRow(self); %orig; }
 - (void)didMoveToWindow {
     %orig;
     MGStyleHostListSurface(self);
