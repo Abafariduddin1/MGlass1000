@@ -1,0 +1,6 @@
+#import <UIKit/UIKit.h>
+
+@interface MGMusicViewController : UITableViewController
+// When supplied, open (or import once) this Drive audio file.
+@property(nonatomic, copy) NSDictionary *driveItem;
+@end

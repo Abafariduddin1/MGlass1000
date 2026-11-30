@@ -1,0 +1,14 @@
+#import <Foundation/Foundation.h>
+
+@interface MGSongStore : NSObject
++ (instancetype)shared;
+- (instancetype)initWithDirectory:(NSURL *)directory;
+// Library operations run on a serial queue. Completions arrive on the main thread.
+- (void)list:(void (^)(NSArray<NSDictionary *> *, NSError *))completion;
+- (void)importURL:(NSURL *)url name:(NSString *)name driveID:(NSString *)driveID
+       completion:(void (^)(NSDictionary *, NSError *))completion;
+- (void)importCapture:(NSURL *)url details:(NSDictionary *)details completion:(void (^)(NSDictionary *, NSError *))completion;
+- (void)save:(NSDictionary *)song completion:(void (^)(NSError *))completion;
+- (void)remove:(NSDictionary *)song completion:(void (^)(NSError *))completion;
+- (NSURL *)audioURL:(NSDictionary *)song;
+@end

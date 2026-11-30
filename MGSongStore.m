@@ -1,0 +1,146 @@
+#import "MGSongStore.h"
+#import <AVFoundation/AVFoundation.h>
+
+static NSError *MGSongError(NSString *message) {
+    return [NSError errorWithDomain:@"MangaGlass.Songs" code:1 userInfo:@{NSLocalizedDescriptionKey:message}];
+}
+static NSURL *MGMetadataURL(NSURL *folder) { return [folder URLByAppendingPathComponent:@"song.plist"]; }
+
+@implementation MGSongStore {
+    NSURL *_directory;
+    dispatch_queue_t _queue;
+}
++ (instancetype)shared {
+    static MGSongStore *store;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
+        store = [[self alloc] initWithDirectory:[support URLByAppendingPathComponent:@"MangaGlass/Songs" isDirectory:YES]];
+    });
+    return store;
+}
+- (instancetype)initWithDirectory:(NSURL *)directory {
+    if ((self = [super init])) {
+        _directory = directory;
+        _queue = dispatch_queue_create("com.custom.mangaglass.songs", DISPATCH_QUEUE_SERIAL);
+    }
+    return self;
+}
+- (NSURL *)folder:(NSDictionary *)song {
+    NSString *identifier = song[@"id"];
+    if (![identifier isKindOfClass:NSString.class] || ![[NSUUID alloc] initWithUUIDString:identifier]) return nil;
+    return [_directory URLByAppendingPathComponent:identifier isDirectory:YES];
+}
+- (NSURL *)audioURL:(NSDictionary *)song {
+    NSString *file = song[@"file"];
+    if (![file isKindOfClass:NSString.class] || ![file.lastPathComponent isEqualToString:file] || ![file hasPrefix:@"audio."]) return nil;
+    return [[self folder:song] URLByAppendingPathComponent:file];
+}
+- (NSArray *)readList:(NSError **)error {
+    NSFileManager *manager = NSFileManager.defaultManager;
+    if (![manager createDirectoryAtURL:_directory withIntermediateDirectories:YES attributes:nil error:error]) return nil;
+    NSArray *folders = [manager contentsOfDirectoryAtURL:_directory includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:error];
+    if (!folders) return nil;
+    NSMutableArray *songs = [NSMutableArray array];
+    for (NSURL *folder in folders) {
+        NSDictionary *song = [NSDictionary dictionaryWithContentsOfURL:MGMetadataURL(folder) error:NULL];
+        if ([song[@"id"] isEqual:folder.lastPathComponent] && [self audioURL:song] && [song[@"title"] isKindOfClass:NSString.class]) [songs addObject:song];
+    }
+    [songs sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"title"] localizedStandardCompare:b[@"title"]];
+    }];
+    return songs;
+}
+- (void)list:(void (^)(NSArray *, NSError *))completion {
+    dispatch_async(_queue, ^{
+        NSError *error = nil;
+        NSArray *songs = [self readList:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(songs, error); });
+    });
+}
+- (NSDictionary *)copyAudio:(NSURL *)url name:(NSString *)name driveID:(NSString *)driveID details:(NSDictionary *)details error:(NSError **)error {
+    NSFileManager *manager = NSFileManager.defaultManager;
+    if (![manager createDirectoryAtURL:_directory withIntermediateDirectories:YES attributes:nil error:error]) return nil;
+    if (driveID.length || details[@"captureKey"]) {
+        NSArray *songs = [self readList:error];
+        if (!songs) return nil;
+        for (NSDictionary *song in songs) if ([song[@"driveID"] isEqual:driveID] || [song[@"captureKey"] isEqual:details[@"captureKey"]]) return song;
+    }
+    NSString *identifier = NSUUID.UUID.UUIDString;
+    NSURL *staging = [_directory URLByAppendingPathComponent:[@"." stringByAppendingString:identifier] isDirectory:YES];
+    if (![manager createDirectoryAtURL:staging withIntermediateDirectories:NO attributes:nil error:error]) return nil;
+    @try {
+        NSString *ext = name.pathExtension.lowercaseString;
+        if (!ext.length || ext.length > 12 || [ext rangeOfCharacterFromSet:NSCharacterSet.alphanumericCharacterSet.invertedSet].location != NSNotFound) ext = @"data";
+        NSString *file = [@"audio" stringByAppendingPathExtension:ext];
+        NSURL *audio = [staging URLByAppendingPathComponent:file];
+        if (details) {
+            if (![manager moveItemAtURL:url toURL:audio error:error]) return nil;
+        } else if (![manager copyItemAtURL:url toURL:audio error:error]) return nil;
+        AVAudioFile *source = [[AVAudioFile alloc] initForReading:audio error:error];
+        if (!source) return nil;
+        AVAudioFormat *format = source.processingFormat;
+        if (source.length <= 0 || !format.channelCount || format.channelCount > 2 || format.sampleRate <= 0) {
+            *error = MGSongError(@"Choose a mono or stereo audio file with playable audio."); return nil;
+        }
+        AVAudioPCMBuffer *probe = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:256];
+        if (![source readIntoBuffer:probe error:error]) return nil;
+        if (!probe.frameLength) { *error = MGSongError(@"This file contains no readable audio."); return nil; }
+        NSString *title = name.stringByDeletingPathExtension;
+        NSMutableDictionary *song = [@{@"id":identifier, @"file":file, @"title":title.length ? title : @"Untitled",
+            @"artist":@"", @"album":@"", @"rate":@1, @"bass":@0} mutableCopy];
+        if (details) {
+            for (NSString *key in @[@"captureKey", @"title", @"artist", @"album"]) if (details[key]) song[key] = details[key];
+            if (![staging setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:error]) return nil;
+        }
+        if (driveID.length) song[@"driveID"] = driveID;
+        if (![song writeToURL:MGMetadataURL(staging) error:error]) return nil;
+        if (![manager moveItemAtURL:staging toURL:[self folder:song] error:error]) return nil;
+        return [song copy];
+    } @finally {
+        [manager removeItemAtURL:staging error:NULL];
+    }
+}
+- (void)importURL:(NSURL *)url name:(NSString *)name driveID:(NSString *)driveID completion:(void (^)(NSDictionary *, NSError *))completion {
+    dispatch_async(_queue, ^{
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        __block NSDictionary *song = nil;
+        __block NSError *failure = nil;
+        NSError *coordination = nil;
+        NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+        [coordinator coordinateReadingItemAtURL:url options:0 error:&coordination byAccessor:^(NSURL *readable) {
+            NSError *readError = nil;
+            song = [self copyAudio:readable name:name driveID:driveID details:nil error:&readError];
+            failure = readError;
+        }];
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(song, failure ?: coordination); });
+    });
+}
+- (void)importCapture:(NSURL *)url details:(NSDictionary *)details completion:(void (^)(NSDictionary *, NSError *))completion {
+    dispatch_async(_queue, ^{
+        NSError *error = nil;
+        NSDictionary *song = [self copyAudio:url name:url.lastPathComponent driveID:nil details:details error:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(song, error); });
+    });
+}
+- (void)save:(NSDictionary *)song completion:(void (^)(NSError *))completion {
+    NSDictionary *snapshot = [song copy];
+    dispatch_async(_queue, ^{
+        NSError *error = nil;
+        NSURL *folder = [self folder:snapshot];
+        if (!folder) error = MGSongError(@"Song identity is missing.");
+        else [snapshot writeToURL:MGMetadataURL(folder) error:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
+    });
+}
+- (void)remove:(NSDictionary *)song completion:(void (^)(NSError *))completion {
+    dispatch_async(_queue, ^{
+        NSError *error = nil;
+        NSURL *folder = [self folder:song];
+        if (!folder) error = MGSongError(@"Song identity is missing.");
+        else [NSFileManager.defaultManager removeItemAtURL:folder error:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
+    });
+}
+@end

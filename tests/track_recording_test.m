@@ -1,0 +1,47 @@
+#import "../MGTrackRecording.h"
+#include <assert.h>
+#include <math.h>
+
+static CMSampleBufferRef packet(int index, BOOL audible) {
+    AudioStreamBasicDescription desc = {0};
+    desc.mSampleRate = 8000;
+    desc.mFormatID = kAudioFormatLinearPCM;
+    desc.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+    desc.mBytesPerPacket = desc.mBytesPerFrame = 2;
+    desc.mFramesPerPacket = desc.mChannelsPerFrame = 1;
+    desc.mBitsPerChannel = 16;
+    CMAudioFormatDescriptionRef format = NULL;
+    assert(CMAudioFormatDescriptionCreate(NULL, &desc, 0, NULL, 0, NULL, NULL, &format) == noErr);
+    CMBlockBufferRef data = NULL;
+    int16_t pcm[800];
+    for (int i = 0; i < 800; ++i) pcm[i] = audible ? (int16_t)(sin(i * 0.2) * 9000) : 0;
+    assert(CMBlockBufferCreateWithMemoryBlock(NULL, NULL, sizeof(pcm), NULL, NULL, 0, sizeof(pcm), 0, &data) == noErr);
+    assert(CMBlockBufferReplaceDataBytes(pcm, data, 0, sizeof(pcm)) == noErr);
+    CMSampleBufferRef sample = NULL;
+    CMSampleTimingInfo timing = { CMTimeMake(1, 8000), CMTimeMake(index, 10), kCMTimeInvalid };
+    size_t size = 2;
+    assert(CMSampleBufferCreateReady(NULL, data, format, 800, 1, &timing, 1, &size, &sample) == noErr);
+    CFRelease(format); CFRelease(data);
+    return sample;
+}
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        assert(argc == 2);
+        MGTrackRecording *track = [MGTrackRecording new];
+        track.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[1]]];
+        track.expectedPTS = NAN; track.duration = 3;
+        for (int i = 0; i < 20; i++) {
+            CMSampleBufferRef sample = packet(i, i >= 10);
+            [track append:sample]; CFRelease(sample);
+        }
+        assert(!track.failure && fabs(track.seconds - 2) < 0.001 && fabs(track.audible - 1) < 0.001);
+        CMSampleBufferRef jumped = packet(24, YES);
+        [track append:jumped]; CFRelease(jumped);
+        assert(track.failure && fabs(track.seconds - 2) < 0.001);
+        track.file = nil;
+        AVAudioFile *file = [[AVAudioFile alloc] initForReading:track.url error:NULL];
+        assert(file && file.length == 16000);
+        puts("Native PCM recording, silence detection, interrupted timestamps and CAF reopening passed.");
+    }
+    return 0;
+}
