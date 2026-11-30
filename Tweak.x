@@ -8,16 +8,45 @@
 #import "MGMusicViewController.h"
 #include <math.h>
 
-// An owned tab bar routes each item to its original action. Spotify's tab views,
-// transforms, controller order and coordinate-based hit tests stay untouched.
-@interface MGTabDockView : UIView
+@interface MGDockButton : UIButton
+@property(nonatomic,strong) UIImageView *glyph;
+@property(nonatomic,strong) UILabel *caption;
+@property(nonatomic,strong) UIView *highlight;
 @end
-@implementation MGTabDockView
+
+@implementation MGDockButton
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self=[super initWithFrame:frame])) {
+        _highlight=[UIView new]; _highlight.userInteractionEnabled=NO;
+        _highlight.layer.cornerCurve=kCACornerCurveContinuous;
+        _glyph=[UIImageView new]; _glyph.contentMode=UIViewContentModeScaleAspectFit;
+        _caption=[UILabel new]; _caption.textAlignment=NSTextAlignmentCenter;
+        _caption.font=[UIFont preferredFontForTextStyle:UIFontTextStyleCaption2];
+        _caption.adjustsFontForContentSizeCategory=YES; _caption.adjustsFontSizeToFitWidth=YES;
+        _caption.minimumScaleFactor=.75;
+        _glyph.userInteractionEnabled=NO; _caption.userInteractionEnabled=NO;
+        [self addSubview:_highlight]; [self addSubview:_glyph]; [self addSubview:_caption];
+    }
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect bounds=self.bounds;
+    self.highlight.frame=CGRectInset(bounds,2,1);
+    self.highlight.layer.cornerRadius=CGRectGetHeight(self.highlight.bounds)/2;
+    self.glyph.frame=CGRectMake((CGRectGetWidth(bounds)-24)/2,7,24,24);
+    self.caption.frame=CGRectMake(2,CGRectGetHeight(bounds)-20,MAX(0,CGRectGetWidth(bounds)-4),16);
+}
 @end
-@interface MGReplacementTabBar : UITabBar
-@end
-@implementation MGReplacementTabBar
-@end
+
+static void MGStylePill(UIVisualEffectView *surface, CGFloat radius) {
+    BOOL glass=[[MGSettings shared] flag:@"glass"] && !UIAccessibilityIsReduceTransparencyEnabled();
+    surface.effect=glass ? MGGlassEffect() : nil;
+    surface.contentView.backgroundColor=[MGBackgroundColor() colorWithAlphaComponent:glass ? .24 : 1];
+    surface.clipsToBounds=YES; surface.layer.cornerCurve=kCACornerCurveContinuous;
+    surface.layer.cornerRadius=radius; surface.layer.borderWidth=1.0/UIScreen.mainScreen.scale;
+    surface.layer.borderColor=[MGTextColor() colorWithAlphaComponent:.24].CGColor;
+}
 @interface MGDockEntry : NSObject
 @property (nonatomic, weak) UIControl *control;
 @property (nonatomic, weak) UITabBarController *controller;
@@ -59,7 +88,7 @@ static void MGMountVersionFooter(UIViewController *controller) {
     }
     if (!best || objc_getAssociatedObject(best,&MGHomeFooterKey)) return;
     UILabel *label=[UILabel new];
-    label.text=@"MangaGlass 3.4 · " @MG_STRINGIFY(MG_BUILD_SHA);
+    label.text=@"MangaGlass 3.4.1 · " @MG_STRINGIFY(MG_BUILD_SHA);
     label.font=[UIFont preferredFontForTextStyle:UIFontTextStyleCaption1]; label.textColor=UIColor.secondaryLabelColor;
     label.backgroundColor=MGBackgroundColor(); label.textAlignment=NSTextAlignmentCenter;
     objc_setAssociatedObject(best,&MGHomeFooterKey,label,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -77,13 +106,19 @@ static BOOL MGSpotifyWindow(UIWindow *window) {
     }
     return NO;
 }
-@interface MGDockCoordinator : NSObject <UITabBarDelegate>
+@interface MGDockCoordinator : NSObject
 @property (nonatomic, weak) UIWindow *window;
 @property (nonatomic, weak) UIView *dock;
-@property (nonatomic, strong) MGTabDockView *cover;
-@property (nonatomic, strong) MGReplacementTabBar *bar;
+@property (nonatomic, weak) UIView *concealedDock;
+@property (nonatomic) float dockOpacity;
+@property (nonatomic) BOOL dockAccessibilityHidden, dockInteractionEnabled;
+@property (nonatomic, strong) UIVisualEffectView *cover, *playerSurface, *popup;
+@property (nonatomic, strong) UIControl *menuShield;
+@property (nonatomic, weak) UIButton *menuAnchor;
+@property (nonatomic, strong) UIStackView *tabs;
+@property (nonatomic, copy) NSArray<MGDockButton *> *tabButtons;
 @property (nonatomic, copy) NSArray<MGDockEntry *> *entries;
-@property (nonatomic, strong) UIButton *button, *menuButton;
+@property (nonatomic, strong) UIButton *button;
 @property (nonatomic, strong) UIStackView *player;
 @property (nonatomic, strong) UIButton *pauseButton;
 @property (nonatomic, strong) UILabel *trackName;
@@ -121,14 +156,14 @@ static NSString *MGDockSymbol(NSString *role, BOOL selected) {
     if ([role isEqualToString:@"create"]) return @"plus";
     return @"magnifyingglass";
 }
-static UIView *MGFindDock(UIWindow *window) {
+static UIView *MGFindDock(UIWindow *window, UIView *concealedDock) {
     NSMutableArray<UIView *> *queue=[window.subviews mutableCopy];
     for (NSUInteger i=0; i<queue.count && i<400; i++) {
         UIView *view=queue[i];
-        if (view.hidden || view.alpha<.01 || [view isKindOfClass:[MGTabDockView class]]) continue;
+        if (view.hidden || (view!=concealedDock && view.alpha<.01)) continue;
         NSString *name=NSStringFromClass(view.class).lowercaseString;
         BOOL candidate=[view isKindOfClass:[UITabBar class]] || [name containsString:@"tabbar"] || [name containsString:@"bottomnavigation"];
-        if (candidate && ![view isKindOfClass:[MGReplacementTabBar class]]) {
+        if (candidate) {
             CGRect rect=[view convertRect:view.bounds toView:window];
             if (rect.size.width>window.bounds.size.width*.6 && rect.size.height>=32 && rect.size.height<=160 && CGRectGetMinY(rect)>=window.bounds.size.height*.65 && CGRectGetMinY(rect)<window.bounds.size.height) return view;
         }
@@ -198,7 +233,7 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     } return self;
 }
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
-- (void)changed:(NSNotification *)notification { if (MGIsAppearancePreference(notification.userInfo[@"key"])) self.appearanceDirty=YES; [self schedule]; }
+- (void)changed:(NSNotification *)notification { if (MGIsAppearancePreference(notification.userInfo[@"key"]) || [notification.name isEqual:UIAccessibilityReduceTransparencyStatusDidChangeNotification]) { self.appearanceDirty=YES; if (self.playerSurface) MGStylePill(self.playerSurface,24); } [self schedule]; }
 - (void)schedule {
     if (!NSThread.isMainThread) { __weak typeof(self) weakSelf=self; dispatch_async(dispatch_get_main_queue(),^{ [weakSelf schedule]; }); return; }
     if (self.queued || self.refreshing) return; self.queued=YES; __weak typeof(self) weakSelf=self;
@@ -216,67 +251,133 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     }
     return YES;
 }
+- (void)restoreNativeDock {
+    UIView *dock=self.concealedDock;
+    if (!dock) return;
+    if (dock.layer.opacity==0) dock.layer.opacity=self.dockOpacity;
+    dock.accessibilityElementsHidden=self.dockAccessibilityHidden;
+    dock.userInteractionEnabled=self.dockInteractionEnabled;
+    self.concealedDock=nil;
+}
+- (void)concealNativeDock:(UIView *)dock {
+    if (self.concealedDock!=dock) {
+        [self restoreNativeDock];
+        self.concealedDock=dock; self.dockOpacity=dock.layer.opacity;
+        self.dockAccessibilityHidden=dock.accessibilityElementsHidden;
+        self.dockInteractionEnabled=dock.userInteractionEnabled;
+    }
+    dock.layer.opacity=0;
+    dock.accessibilityElementsHidden=YES;
+    dock.userInteractionEnabled=NO;
+}
 - (BOOL)placeInDock:(UIView *)dock {
     NSArray<MGDockEntry *> *entries=MGDockEntries(dock,self.window);
     if (entries.count<2 || entries.count>5) return NO;
-    NSUInteger create=NSNotFound;
-    for (NSUInteger i=0; i<entries.count; i++) if ([entries[i].role isEqualToString:@"create"]) create=i;
-    if (create==NSNotFound || self.window.bounds.size.width/entries.count<52) return NO;
+    NSUInteger create=[entries indexOfObjectPassingTest:^BOOL(MGDockEntry *entry,NSUInteger index,BOOL *stop) {
+        (void)index; (void)stop; return [entry.role isEqual:@"create"];
+    }];
+    CGRect safe=self.window.safeAreaLayoutGuide.layoutFrame;
+    CGFloat width=MIN(CGRectGetWidth(safe)-28,500), height=56;
+    if (create==NSNotFound || width/entries.count<44 || CGRectGetHeight(safe)<height) return NO;
     if (!self.cover) {
-        self.cover=[MGTabDockView new]; self.bar=[MGReplacementTabBar new]; self.bar.delegate=self;
-        [self.cover addSubview:self.bar]; [self.window addSubview:self.cover];
+        self.cover=[[UIVisualEffectView alloc] initWithEffect:nil];
+        self.tabs=[[UIStackView alloc] initWithFrame:CGRectZero];
+        self.tabs.distribution=UIStackViewDistributionFillEqually;
+        [self.cover.contentView addSubview:self.tabs]; [self.window addSubview:self.cover];
     }
     if (![self matchesEntries:entries]) {
-        self.entries=entries; NSMutableArray *items=[NSMutableArray array];
-        for (NSUInteger i=0; i<entries.count; i++) {
-            if (i==create) { [items addObject:[[UITabBarItem alloc] initWithTitle:@"M & S" image:[UIImage systemImageNamed:@"books.vertical"] tag:-1]]; continue; }
-            MGDockEntry *entry=entries[i]; UITabBarItem *item=[[UITabBarItem alloc] initWithTitle:entry.title image:entry.image selectedImage:entry.selectedImage]; item.tag=(NSInteger)i; [items addObject:item];
+        [self closeMenu];
+        self.entries=entries;
+        for (UIView *view in self.tabs.arrangedSubviews) [view removeFromSuperview];
+        NSMutableArray<MGDockButton *> *buttons=[NSMutableArray array];
+        for (NSUInteger i=0;i<entries.count;i++) {
+            MGDockButton *button=[MGDockButton new]; button.tag=(NSInteger)i;
+            button.caption.text=i==create ? @"M&S" : entries[i].title;
+            button.accessibilityLabel=button.caption.text;
+            if (i==create) button.accessibilityHint=@"Opens Manga and My Songs";
+            [button addTarget:self action:i==create ? @selector(openMenu:) : @selector(activateTab:) forControlEvents:UIControlEventTouchUpInside];
+            [self.tabs addArrangedSubview:button]; [buttons addObject:button];
         }
-        [self.bar setItems:items animated:NO]; self.appearanceDirty=YES;
+        self.tabButtons=buttons;
     }
-    CGRect rect=[dock convertRect:dock.bounds toView:self.window]; CGFloat bottom=self.window.safeAreaInsets.bottom;
-    CGFloat top=MAX(0,CGRectGetMinY(rect));
-    self.cover.frame=CGRectMake(0,top,self.window.bounds.size.width,self.window.bounds.size.height-top);
-    // Cover the whole native dock, including the strip above its safe-area controls.
-    // Keep its original controls available for routing selections.
-    self.cover.backgroundColor=[MGBackgroundColor() colorWithAlphaComponent:1];
-    CGFloat h=MIN(54,MAX(40,self.cover.bounds.size.height-bottom-4));
-    CGFloat w=MIN(460,self.cover.bounds.size.width-24);
-    self.bar.frame=CGRectMake((self.cover.bounds.size.width-w)/2,MAX(0,(self.cover.bounds.size.height-bottom-h)/2),w,h);
-    if (self.appearanceDirty) {
-        MGStyleBar(self.bar);
-        self.bar.layer.masksToBounds=YES; self.bar.layer.borderWidth=1;
-        self.bar.layer.borderColor=[MGAccentColor() colorWithAlphaComponent:.45].CGColor;
-        self.bar.itemPositioning=UITabBarItemPositioningFill;
-        self.appearanceDirty=NO;
+    self.cover.frame=CGRectMake(CGRectGetMidX(safe)-width/2,CGRectGetMaxY(safe)-height-6,width,height);
+    self.tabs.frame=CGRectInset(self.cover.bounds,5,3);
+    if (self.appearanceDirty || !self.cover.layer.cornerRadius) {
+        MGStylePill(self.cover,height/2); self.appearanceDirty=NO;
     }
-    self.bar.layer.cornerRadius=h/2;
-    if (!self.menuButton) {
-        self.menuButton=[UIButton buttonWithType:UIButtonTypeCustom];
-        self.menuButton.accessibilityLabel=@"Manga and My Songs";
-        __weak typeof(self) weakSelf=self;
-        UIAction *books=[UIAction actionWithTitle:@"Manga" image:[UIImage systemImageNamed:@"book"] identifier:nil handler:^(__unused UIAction *action){ MGPresentLibrary(weakSelf.window); }];
-        UIAction *songs=[UIAction actionWithTitle:@"My Songs" image:[UIImage systemImageNamed:@"music.note.list"] identifier:nil handler:^(__unused UIAction *action){
-            UIViewController *root=weakSelf.window.rootViewController;
-            if (!root || root.presentedViewController) return;
-            MGMusicViewController *music=[[MGMusicViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-            UINavigationController *nav=[[UINavigationController alloc] initWithRootViewController:music];
-            nav.modalPresentationStyle=UIModalPresentationPageSheet;
-            [root presentViewController:nav animated:YES completion:nil];
-        }];
-        self.menuButton.menu=[UIMenu menuWithTitle:@"" children:@[books,songs]];
-        self.menuButton.showsMenuAsPrimaryAction=YES;
-        [self.cover addSubview:self.menuButton];
-    }
-    CGFloat slot=w/entries.count;
-    NSUInteger visualIndex=self.bar.effectiveUserInterfaceLayoutDirection==UIUserInterfaceLayoutDirectionRightToLeft ? entries.count-1-create : create;
-    self.menuButton.frame=CGRectMake(self.bar.frame.origin.x+slot*visualIndex,self.bar.frame.origin.y,slot,h);
+    [self concealNativeDock:dock];
     self.cover.hidden=NO; self.button.hidden=YES;
     [self syncSelection];
-    if (self.window.subviews.lastObject != self.cover) [self.window bringSubviewToFront:self.cover];
-    [self updatePlayerAbove:top];
+    [self.window bringSubviewToFront:self.cover];
+    [self updatePlayerAbove:CGRectGetMinY(self.cover.frame)];
+    [self placeMenu];
     return YES;
 }
+- (void)closeMenu {
+    [self.menuShield removeFromSuperview]; self.menuShield=nil;
+    self.popup=nil; self.menuAnchor=nil;
+    [self syncSelection];
+}
+- (void)placeMenu {
+    UIButton *anchor=self.menuAnchor;
+    if (!self.menuShield || !anchor.window) return;
+    CGRect safe=self.window.safeAreaLayoutGuide.layoutFrame;
+    CGRect tab=[anchor convertRect:anchor.bounds toView:self.window];
+    CGFloat width=MIN(214,CGRectGetWidth(safe)-24), height=108;
+    CGFloat x=MIN(CGRectGetMaxX(safe)-width-12,MAX(CGRectGetMinX(safe)+12,CGRectGetMidX(tab)-width/2));
+    CGFloat y=MAX(CGRectGetMinY(safe)+8,CGRectGetMinY(tab)-height-10);
+    self.menuShield.frame=self.window.bounds;
+    self.popup.frame=CGRectMake(x,y,width,height);
+    [self.window bringSubviewToFront:self.menuShield];
+}
+- (void)openMenu:(UIButton *)anchor {
+    if (self.menuShield) { [self closeMenu]; return; }
+    self.menuAnchor=anchor;
+    self.menuShield=[[UIControl alloc] initWithFrame:self.window.bounds];
+    self.menuShield.accessibilityViewIsModal=YES;
+    [self.menuShield addTarget:self action:@selector(closeMenu) forControlEvents:UIControlEventTouchUpInside];
+    self.popup=[[UIVisualEffectView alloc] initWithEffect:nil];
+    MGStylePill(self.popup,22);
+    UIStackView *choices=[UIStackView new]; choices.axis=UILayoutConstraintAxisVertical;
+    choices.distribution=UIStackViewDistributionFillEqually;
+    for (NSUInteger i=0;i<2;i++) {
+        UIButton *choice=[UIButton buttonWithType:UIButtonTypeSystem];
+        NSString *title=i==0 ? @"Manga" : @"My Songs";
+        [choice setTitle:title forState:UIControlStateNormal];
+        [choice setImage:[UIImage systemImageNamed:i==0 ? @"book.closed" : @"music.note.list"] forState:UIControlStateNormal];
+        choice.tintColor=MGTextColor();
+        choice.tag=(NSInteger)i; [choice addTarget:self action:@selector(openDestination:) forControlEvents:UIControlEventTouchUpInside];
+        [choices addArrangedSubview:choice];
+    }
+    UIButton *dismiss=[UIButton buttonWithType:UIButtonTypeSystem];
+    [dismiss setImage:[UIImage systemImageNamed:@"xmark.circle.fill"] forState:UIControlStateNormal];
+    dismiss.accessibilityLabel=@"Close Manga and My Songs menu"; dismiss.tintColor=MGTextColor();
+    [dismiss addTarget:self action:@selector(closeMenu) forControlEvents:UIControlEventTouchUpInside];
+    choices.translatesAutoresizingMaskIntoConstraints=NO; dismiss.translatesAutoresizingMaskIntoConstraints=NO;
+    [self.popup.contentView addSubview:choices]; [self.popup.contentView addSubview:dismiss];
+    UILayoutGuide *safe=self.popup.contentView.layoutMarginsGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [choices.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor], [choices.trailingAnchor constraintEqualToAnchor:dismiss.leadingAnchor],
+        [choices.topAnchor constraintEqualToAnchor:safe.topAnchor], [choices.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+        [dismiss.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor], [dismiss.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
+        [dismiss.widthAnchor constraintEqualToConstant:44], [dismiss.heightAnchor constraintEqualToConstant:44]
+    ]];
+    [self.menuShield addSubview:self.popup]; [self.window addSubview:self.menuShield];
+    [self placeMenu]; [self syncSelection];
+    UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification,choices.arrangedSubviews.firstObject);
+}
+- (void)openDestination:(UIButton *)choice {
+    [self closeMenu];
+    if (choice.tag==0) { MGPresentLibrary(self.window); return; }
+    UIViewController *root=self.window.rootViewController;
+    if (!root || root.presentedViewController) return;
+    MGMusicViewController *music=[[MGMusicViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    UINavigationController *nav=[[MGNavigationController alloc] initWithRootViewController:music];
+    nav.modalPresentationStyle=UIModalPresentationPageSheet;
+    music.navigationItem.leftBarButtonItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closeSongs)];
+    [root presentViewController:nav animated:YES completion:nil];
+}
+- (void)closeSongs { [self.window.rootViewController dismissViewControllerAnimated:YES completion:nil]; }
 - (UIButton *)playerButton:(NSString *)icon label:(NSString *)label action:(SEL)action {
     UIButton *button=[UIButton buttonWithType:UIButtonTypeSystem];
     [button setImage:[UIImage systemImageNamed:icon] forState:UIControlStateNormal];
@@ -285,7 +386,7 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
 }
 - (void)updatePlayerAbove:(CGFloat)top {
     NSDictionary *song=MGSongPlayer.shared.currentSong;
-    self.player.hidden=!song;
+    self.playerSurface.hidden=!song;
     if (!song) return;
     if (!self.player) {
         self.trackName=[UILabel new]; self.trackName.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
@@ -293,15 +394,17 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
         self.pauseButton=[self playerButton:@"pause.fill" label:@"Pause" action:@selector(toggleSong)];
         self.player=[[UIStackView alloc] initWithArrangedSubviews:@[self.trackName,[self playerButton:@"backward.end.fill" label:@"Previous" action:@selector(previousSong)],self.pauseButton,[self playerButton:@"forward.end.fill" label:@"Next" action:@selector(nextSong)],[self playerButton:@"ellipsis" label:@"Audio effects and repeat" action:@selector(songMenu:)] ]];
         self.player.layoutMarginsRelativeArrangement=YES; self.player.layoutMargins=UIEdgeInsetsMake(0,12,0,4);
-        self.player.layer.cornerRadius=22; self.player.clipsToBounds=YES; [self.window addSubview:self.player];
+        self.playerSurface=[[UIVisualEffectView alloc] initWithEffect:nil];
+        [self.playerSurface.contentView addSubview:self.player]; [self.window addSubview:self.playerSurface];
+        MGStylePill(self.playerSurface,24);
     }
     self.trackName.text=song[@"title"]; self.trackName.textColor=MGTextColor();
     BOOL playing=MGSongPlayer.shared.playing;
     [self.pauseButton setImage:[UIImage systemImageNamed:playing ? @"pause.fill" : @"play.fill"] forState:UIControlStateNormal];
     self.pauseButton.accessibilityLabel=playing ? @"Pause" : @"Play";
-    self.player.backgroundColor=[MGBackgroundColor() colorWithAlphaComponent:1];
-    self.player.frame=CGRectMake(CGRectGetMinX(self.bar.frame),top-46,CGRectGetWidth(self.bar.frame),44);
-    if (self.window.subviews.lastObject!=self.player) [self.window bringSubviewToFront:self.player];
+    self.playerSurface.frame=CGRectMake(CGRectGetMinX(self.cover.frame),top-56,CGRectGetWidth(self.cover.frame),48);
+    self.player.frame=self.playerSurface.bounds;
+    [self.window bringSubviewToFront:self.playerSurface];
 }
 - (void)toggleSong { [MGSongPlayer.shared toggle:MGSongPlayer.shared.currentSong error:NULL]; }
 - (void)previousSong { [MGSongPlayer.shared advance:-1 error:NULL]; }
@@ -328,13 +431,22 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
         if (entry.control && entry.control==self.lastActivated) selected=(NSInteger)i;
     }
     if (selected<0) selected=0;
-    for (UITabBarItem *item in self.bar.items) if (item.tag==selected && self.bar.selectedItem!=item) { self.bar.selectedItem=item; break; }
+    for (NSUInteger i=0;i<self.tabButtons.count;i++) {
+        MGDockButton *button=self.tabButtons[i]; MGDockEntry *entry=self.entries[i];
+        BOOL isMenu=[entry.role isEqual:@"create"];
+        BOOL active=isMenu ? button==self.menuAnchor : (NSInteger)i==selected;
+        UIColor *color=active ? MGAccentColor() : MGTextColor();
+        UIImage *image=isMenu ? [UIImage systemImageNamed:@"books.vertical"] : (active ? entry.selectedImage : entry.image);
+        if (!image) image=[UIImage systemImageNamed:@"book.closed"];
+        button.glyph.image=[image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+        button.glyph.tintColor=color; button.caption.textColor=color;
+        button.highlight.backgroundColor=active ? [MGAccentColor() colorWithAlphaComponent:.20] : UIColor.clearColor;
+        button.accessibilityTraits=UIAccessibilityTraitButton | (active ? UIAccessibilityTraitSelected : UIAccessibilityTraitNone);
+    }
 }
-- (void)tabBar:(UITabBar *)tabBar didSelectItem:(UITabBarItem *)item {
-    (void)tabBar;
-    if (item.tag==-1) { [self syncSelection]; return; }
-    if (item.tag<0 || (NSUInteger)item.tag>=self.entries.count) return;
-    MGDockEntry *entry=self.entries[(NSUInteger)item.tag];
+- (void)activateTab:(UIButton *)button {
+    if (button.tag<0 || (NSUInteger)button.tag>=self.entries.count) return;
+    MGDockEntry *entry=self.entries[(NSUInteger)button.tag];
     if (entry.controller) {
         UITabBarController *controller=entry.controller;
         if (entry.originalIndex>=controller.viewControllers.count || entry.originalIndex>=controller.tabBar.items.count || controller.tabBar.items[entry.originalIndex]!=entry.originalItem) { [self schedule]; return; }
@@ -351,28 +463,35 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     }
     [self syncSelection]; [self schedule];
 }
+- (void)hideCustomDock {
+    self.cover.hidden=YES; self.playerSurface.hidden=YES; self.button.hidden=YES;
+    [self closeMenu]; [self restoreNativeDock];
+}
 - (void)updateDock {
     UIWindow *window=self.window;
-    if (!window || !window.isKeyWindow || window.windowLevel!=UIWindowLevelNormal || UIApplication.sharedApplication.applicationState!=UIApplicationStateActive) { self.cover.hidden=YES; self.player.hidden=YES; self.button.hidden=YES; return; }
-    if (window.rootViewController.presentedViewController || !MGSpotifyWindow(window)) { self.cover.hidden=YES; self.player.hidden=YES; self.button.hidden=YES; return; }
+    if (!window || !window.isKeyWindow || window.windowLevel!=UIWindowLevelNormal || UIApplication.sharedApplication.applicationState!=UIApplicationStateActive) { [self hideCustomDock]; return; }
+    if (window.rootViewController.presentedViewController || !MGSpotifyWindow(window)) { [self hideCustomDock]; return; }
     BOOL besideCreate = [[[MGSettings shared] text:@"dockPosition"] isEqualToString:@"besideCreate"];
-    UIView *dock = besideCreate ? MGFindDock(window) : nil;
-    if (dock!=self.dock) { self.dock=dock; self.entries=nil; self.lastActivated=nil; }
+    UIView *dock = besideCreate ? MGFindDock(window,self.concealedDock) : nil;
+    if (dock!=self.dock) { [self restoreNativeDock]; self.dock=dock; self.entries=nil; self.lastActivated=nil; }
     if (dock && [self placeInDock:dock]) return;
-    self.cover.hidden=YES; self.player.hidden=YES;
-    if (![[MGSettings shared] flag:@"floatingFallback"] && ![[[MGSettings shared] text:@"dockPosition"] isEqualToString:@"floating"]) { self.button.hidden=YES; return; }
+    self.cover.hidden=YES; self.playerSurface.hidden=YES;
+    [self restoreNativeDock];
+    if (![[MGSettings shared] flag:@"floatingFallback"] && ![[[MGSettings shared] text:@"dockPosition"] isEqualToString:@"floating"]) {
+        self.button.hidden=YES; [self closeMenu]; return;
+    }
+    if (self.menuAnchor && self.menuAnchor!=self.button) [self closeMenu];
     if (!self.button) {
-        self.button=[UIButton buttonWithType:UIButtonTypeSystem]; [self.button setTitle:@"Manga" forState:UIControlStateNormal]; [self.button setImage:[UIImage systemImageNamed:@"book.closed"] forState:UIControlStateNormal];
-        self.button.accessibilityLabel=@"Manga"; [self.button addTarget:self action:@selector(open) forControlEvents:UIControlEventTouchUpInside];
+        self.button=[UIButton buttonWithType:UIButtonTypeSystem]; [self.button setTitle:@"M&S" forState:UIControlStateNormal]; [self.button setImage:[UIImage systemImageNamed:@"book.closed"] forState:UIControlStateNormal];
+        self.button.accessibilityLabel=@"M&S"; [self.button addTarget:self action:@selector(openMenu:) forControlEvents:UIControlEventTouchUpInside];
         self.pan=[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]; [self.button addGestureRecognizer:self.pan]; [window addSubview:self.button];
     }
     MGStyleButton(self.button); self.button.hidden=NO;
     CGRect safe=window.safeAreaLayoutGuide.layoutFrame;
     if (CGPointEqualToPoint(self.floatingCenter,CGPointZero)) self.floatingCenter=CGPointMake(CGRectGetMaxX(safe)-66,CGRectGetMaxY(safe)-148);
     self.floatingCenter=CGPointMake(MIN(CGRectGetMaxX(safe)-56,MAX(CGRectGetMinX(safe)+56,self.floatingCenter.x)),MIN(CGRectGetMaxY(safe)-22,MAX(CGRectGetMinY(safe)+22,self.floatingCenter.y)));
-    self.button.frame=CGRectMake(self.floatingCenter.x-52,self.floatingCenter.y-22,104,44); if (window.subviews.lastObject != self.button) [window bringSubviewToFront:self.button];
+    self.button.frame=CGRectMake(self.floatingCenter.x-52,self.floatingCenter.y-22,104,44); if (window.subviews.lastObject != self.button) [window bringSubviewToFront:self.button]; [self placeMenu];
 }
-- (void)open { MGPresentLibrary(self.window); self.button.hidden=YES; self.cover.hidden=YES; self.player.hidden=YES; }
 - (void)drag:(UIPanGestureRecognizer *)gesture { CGPoint delta=[gesture translationInView:self.window]; self.floatingCenter=CGPointMake(self.button.center.x+delta.x,self.button.center.y+delta.y); [gesture setTranslation:CGPointZero inView:self.window]; [self refresh]; }
 @end
 static void MGRefreshDock(UIWindow *window) {
@@ -402,11 +521,11 @@ static void MGRefreshDock(UIWindow *window) {
 %hook UITabBar
 - (void)layoutSubviews {
     %orig;
-    if (![self isKindOfClass:[MGReplacementTabBar class]]) MGRefreshDock(self.window);
+    MGRefreshDock(self.window);
 }
 - (void)didMoveToWindow {
     %orig;
-    if (self.window && ![self isKindOfClass:[MGReplacementTabBar class]]) { MGStyleBar(self); MGRefreshDock(self.window); }
+    if (self.window) { MGStyleBar(self); MGRefreshDock(self.window); }
 }
 %end
 %hook UIToolbar
