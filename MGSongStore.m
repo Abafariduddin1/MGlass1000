@@ -51,7 +51,7 @@ static NSURL *MGMetadataURL(NSURL *folder) { return [folder URLByAppendingPathCo
     }];
     return songs;
 }
-- (void)list:(void (^)(NSArray *, NSError *))completion {
+- (void)list:(void (^)(NSArray<NSDictionary *> *, NSError *))completion {
     dispatch_async(_queue, ^{
         NSError *error = nil;
         NSArray *songs = [self readList:&error];
