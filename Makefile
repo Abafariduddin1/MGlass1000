@@ -5,7 +5,7 @@ export TARGET_CODESIGN = true
 include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = MangaGlass
-MangaGlass_FILES = Tweak.x MGOfflineRows.m MGBookDownloads.m MGOfflineCapture.m MGTrackRecording.m MGCaptureRules.c MGMusicViewController.m MGSongStore.m MGSongPlayer.m MGSongEffects.c MGSettings.m MGColorPicker.m MGGlass.m MGCloudClient.m MGPageProvider.m MangaViewController.m MGFileViewController.m MGEpubBook.m MGArchive.c MGReaderGeometry.c
+MangaGlass_FILES = Tweak.x MGOfflineRows.m MGBookDownloads.m MGOfflineCapture.m MGTrackRecording.m MGCaptureRules.c MGMusicViewController.m MGSongStore.m MGSongPlayer.m MGSongEffects.c MGAudioDSP.c MGRebind.c MGStreamEffects.m MGSettings.m MGColorPicker.m MGGlass.m MGCloudClient.m MGPageProvider.m MangaViewController.m MGFileViewController.m MGEpubBook.m MGArchive.c MGReaderGeometry.c
 MGOfflineCapture.m_CFLAGS = -Wno-deprecated-declarations
 MangaGlass_CFLAGS = -Wall -Wextra
 MG_BUILD_SHA := $(shell git rev-parse --short HEAD 2>/dev/null || echo local)

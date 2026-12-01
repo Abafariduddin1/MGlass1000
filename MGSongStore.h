@@ -13,6 +13,7 @@
 - (NSURL *)audioURL:(NSDictionary *)song;
 @end
 
+extern NSString *const MGTrackEffectsChanged;
 NSString *MGSpotifyTrackKey(id value);
 NSDictionary *MGTrackEffectsFor(NSString *track, NSString *title, NSString *artist);
 void MGSaveTrackEffects(NSString *track, NSDictionary *song);

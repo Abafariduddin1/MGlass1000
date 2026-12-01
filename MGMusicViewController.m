@@ -1,10 +1,14 @@
 #import "MGMusicViewController.h"
+#import "MGAudioDSP.h"
+#import "MGGlass.h"
 #import "MGSongStore.h"
 #import "MGOfflineCapture.h"
 #import "MGSongPlayer.h"
+#import "MGStreamEffects.h"
 #import "MGCloudClient.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "MGSongEffects.h"
+#include <math.h>
 
 static void MGMusicError(UIViewController *screen, NSString *message) {
     if (!screen.viewIfLoaded.window || screen.presentedViewController) return;
@@ -13,113 +17,606 @@ static void MGMusicError(UIViewController *screen, NSString *message) {
     [screen presentViewController:alert animated:YES completion:nil];
 }
 
+@interface MGEQGraphView : UIView
+@property (nonatomic) MGDSPSettings dspSettings;
+@end
+
+@implementation MGEQGraphView
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = UIColor.tertiarySystemGroupedBackgroundColor;
+        self.layer.cornerRadius = 14;
+        self.layer.cornerCurve = kCACornerCurveContinuous;
+        self.clipsToBounds = YES;
+        self.contentMode = UIViewContentModeRedraw;
+    }
+    return self;
+}
+- (void)setDspSettings:(MGDSPSettings)dspSettings {
+    _dspSettings = MGDSPNormalize(dspSettings);
+    [self setNeedsDisplay];
+}
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+    CGFloat w = CGRectGetWidth(rect), h = CGRectGetHeight(rect);
+    CGFloat left = 10, right = w - 10, top = 12, bottom = h - 22;
+    CGFloat plotW = MAX(1, right - left), plotH = MAX(1, bottom - top);
+    double minDB = -12.0, maxDB = 18.0;
+    double (^yForDB)(double) = ^double(double db) {
+        double t = (db - minDB) / (maxDB - minDB);
+        if (t < 0) t = 0;
+        if (t > 1) t = 1;
+        return bottom - t * plotH;
+    };
+    double minFreq = 25.0, maxFreq = 18000.0;
+    double logMin = log10(minFreq), logMax = log10(maxFreq);
+    double (^xForFreq)(double) = ^double(double freq) {
+        return left + (log10(freq) - logMin) / (logMax - logMin) * plotW;
+    };
+
+    // Horizontal dB grid lines
+    const double dbLines[] = {-12, -6, 0, 6, 12};
+    for (size_t i = 0; i < sizeof(dbLines) / sizeof(dbLines[0]); i++) {
+        CGFloat y = (CGFloat)yForDB(dbLines[i]);
+        BOOL isZero = fabs(dbLines[i]) < 0.01;
+        CGContextSetStrokeColorWithColor(ctx, [UIColor.labelColor colorWithAlphaComponent:isZero ? 0.20 : 0.08].CGColor);
+        CGContextSetLineWidth(ctx, isZero ? 1.0 : 0.5);
+        CGContextMoveToPoint(ctx, left, y);
+        CGContextAddLineToPoint(ctx, right, y);
+        CGContextStrokePath(ctx);
+    }
+
+    // Vertical frequency grid lines and labels
+    const double freqs[] = {60, 250, 1000, 4000, 16000};
+    NSArray<NSString *> *freqLabels = @[@"60", @"250", @"1k", @"4k", @"16k"];
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [UIFont monospacedDigitSystemFontOfSize:9 weight:UIFontWeightMedium],
+        NSForegroundColorAttributeName: UIColor.tertiaryLabelColor
+    };
+    for (NSUInteger i = 0; i < freqLabels.count; i++) {
+        CGFloat x = (CGFloat)xForFreq(freqs[i]);
+        CGContextSetStrokeColorWithColor(ctx, [UIColor.labelColor colorWithAlphaComponent:0.06].CGColor);
+        CGContextSetLineWidth(ctx, 0.5);
+        CGContextMoveToPoint(ctx, x, top);
+        CGContextAddLineToPoint(ctx, x, bottom);
+        CGContextStrokePath(ctx);
+        CGSize sz = [freqLabels[i] sizeWithAttributes:attrs];
+        [freqLabels[i] drawAtPoint:CGPointMake(MIN(right - sz.width, MAX(left, x - sz.width / 2)), bottom + 5) withAttributes:attrs];
+    }
+
+    // Compute curve using shared MGAudioDSP
+    MGDSP dsp;
+    memset(&dsp, 0, sizeof(dsp));
+    MGDSPConfigure(&dsp, 48000.0, 1, self.dspSettings);
+
+    NSInteger steps = 96;
+    UIBezierPath *curve = [UIBezierPath bezierPath];
+    UIBezierPath *fill = [UIBezierPath bezierPath];
+    CGFloat zeroY = (CGFloat)yForDB(0.0);
+    for (NSInteger i = 0; i <= steps; i++) {
+        double frac = (double)i / (double)steps;
+        double freq = pow(10.0, logMin + frac * (logMax - logMin));
+        double db = MGDSPResponseDB(&dsp, freq);
+        CGPoint pt = CGPointMake(left + (CGFloat)frac * plotW, (CGFloat)yForDB(db));
+        if (i == 0) {
+            [curve moveToPoint:pt];
+            [fill moveToPoint:CGPointMake(pt.x, zeroY)];
+            [fill addLineToPoint:pt];
+        } else {
+            [curve addLineToPoint:pt];
+            [fill addLineToPoint:pt];
+        }
+    }
+    [fill addLineToPoint:CGPointMake(right, zeroY)];
+    [fill closePath];
+
+    UIColor *accent = MGAccentColor();
+    CGContextSaveGState(ctx);
+    [fill addClip];
+    NSArray *colors = @[(id)[accent colorWithAlphaComponent:0.32].CGColor, (id)[accent colorWithAlphaComponent:0.03].CGColor];
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGGradientRef gradient = CGGradientCreateWithColors(space, (__bridge CFArrayRef)colors, NULL);
+    CGContextDrawLinearGradient(ctx, gradient, CGPointMake(0, top), CGPointMake(0, bottom), 0);
+    CGGradientRelease(gradient);
+    CGColorSpaceRelease(space);
+    CGContextRestoreGState(ctx);
+
+    [accent setStroke];
+    curve.lineWidth = 2.5;
+    curve.lineJoinStyle = kCGLineJoinRound;
+    curve.lineCapStyle = kCGLineCapRound;
+    [curve stroke];
+}
+@end
+
+@interface MGArtworkTile : UIView
+@end
+@implementation MGArtworkTile {
+    CAGradientLayer *_gradient;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.layer.cornerRadius = 14;
+        self.layer.cornerCurve = kCACornerCurveContinuous;
+        self.clipsToBounds = YES;
+        _gradient = [CAGradientLayer layer];
+        UIColor *accent = MGAccentColor();
+        _gradient.colors = @[
+            (id)[accent colorWithAlphaComponent:0.95].CGColor,
+            (id)[accent colorWithAlphaComponent:0.45].CGColor
+        ];
+        _gradient.startPoint = CGPointMake(0, 0);
+        _gradient.endPoint = CGPointMake(1, 1);
+        [self.layer addSublayer:_gradient];
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:22 weight:UIImageSymbolWeightSemibold];
+        UIImageView *note = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"music.note" withConfiguration:cfg]];
+        note.tintColor = UIColor.whiteColor;
+        note.translatesAutoresizingMaskIntoConstraints = NO;
+        [self addSubview:note];
+        [NSLayoutConstraint activateConstraints:@[
+            [note.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+            [note.centerYAnchor constraintEqualToAnchor:self.centerYAnchor]
+        ]];
+    }
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _gradient.frame = self.bounds;
+}
+@end
+
 @interface MGSongEditor : UIViewController
 @property(nonatomic, copy) NSDictionary *song;
 @property(nonatomic, copy) NSString *spotifyTrack;
 @end
 @implementation MGSongEditor {
     UIStackView *_stack;
-    UILabel *_credits, *_rateLabel, *_bassLabel;
+    UILabel *_titleLabel, *_credits, *_rateValue, *_bassValue, *_eqBadge, *_streamStatus;
     UISlider *_rate, *_bass;
-    UISegmentedControl *_presets;
-    UIButton *_play, *_eq;
+    MGEQGraphView *_graph;
+    NSArray<UIButton *> *_quickButtons;
+    NSArray<UIButton *> *_eqButtons;
+    UIScrollView *_eqScroll;
+    UIButton *_play;
+    NSTimer *_statusTimer;
     NSUInteger _revision;
     NSDictionary *_saved;
 }
-- (UILabel *)label {
-    UILabel *label = [UILabel new];
-    label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-    label.adjustsFontForContentSizeCategory = YES; label.numberOfLines = 0;
-    [_stack addArrangedSubview:label];
-    return label;
+- (UIView *)makeCard {
+    UIView *card = [UIView new];
+    card.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    card.layer.cornerRadius = 20;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
+    card.layer.borderWidth = 0.5;
+    card.layer.borderColor = [UIColor.separatorColor colorWithAlphaComponent:0.35].CGColor;
+    return card;
 }
-- (UISlider *)slider:(NSString *)label minimum:(float)min maximum:(float)max {
+- (UIButton *)makeChipWithTitle:(NSString *)title tag:(NSInteger)tag action:(SEL)action horizontalPadding:(CGFloat)padH verticalPadding:(CGFloat)padV {
+    UIButton *chip = [UIButton buttonWithType:UIButtonTypeCustom];
+    chip.tag = tag;
+    if (@available(iOS 15.0, *)) {
+        UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+        cfg.contentInsets = NSDirectionalEdgeInsetsMake(padV, padH, padV, padH);
+        cfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+        cfg.title = title;
+        cfg.titleLineBreakMode = NSLineBreakByTruncatingTail;
+        cfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *inAttrs) {
+            NSMutableDictionary *out = [inAttrs mutableCopy];
+            out[NSFontAttributeName] = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+            return out;
+        };
+        chip.configuration = cfg;
+    } else {
+        [chip setTitle:title forState:UIControlStateNormal];
+        chip.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        chip.layer.cornerRadius = 16;
+        chip.layer.cornerCurve = kCACornerCurveContinuous;
+    }
+    [chip addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return chip;
+}
+- (void)styleChip:(UIButton *)chip selected:(BOOL)selected {
+    UIColor *accent = MGAccentColor();
+    UIColor *bg = selected ? accent : UIColor.tertiarySystemGroupedBackgroundColor;
+    UIColor *fg = selected ? UIColor.whiteColor : UIColor.labelColor;
+    if (@available(iOS 15.0, *)) {
+        UIButtonConfiguration *cfg = chip.configuration ?: [UIButtonConfiguration plainButtonConfiguration];
+        cfg.background.backgroundColor = bg;
+        cfg.baseForegroundColor = fg;
+        chip.configuration = cfg;
+    } else {
+        chip.backgroundColor = bg;
+        [chip setTitleColor:fg forState:UIControlStateNormal];
+    }
+}
+- (UIView *)makeSliderCardWithIcon:(NSString *)iconName
+                             title:(NSString *)title
+                        valueLabel:(UILabel *__strong *)valueOut
+                            slider:(UISlider *__strong *)sliderOut
+                           minimum:(float)min
+                           maximum:(float)max
+                             ticks:(NSArray<NSString *> *)ticks
+                       resetAction:(SEL)resetAction {
+    UIView *card = [self makeCard];
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold];
+    UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:iconName withConfiguration:cfg]];
+    icon.tintColor = MGAccentColor();
+    icon.contentMode = UIViewContentModeScaleAspectFit;
+    [icon.widthAnchor constraintEqualToConstant:22].active = YES;
+
+    UILabel *heading = [UILabel new];
+    heading.text = title;
+    heading.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    heading.textColor = UIColor.labelColor;
+
+    UILabel *value = [UILabel new];
+    value.font = [UIFont monospacedDigitSystemFontOfSize:14 weight:UIFontWeightBold];
+    value.textColor = MGAccentColor();
+    *valueOut = value;
+
+    UIButton *reset = [UIButton buttonWithType:UIButtonTypeSystem];
+    [reset setTitle:@"Reset" forState:UIControlStateNormal];
+    reset.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    reset.tintColor = UIColor.secondaryLabelColor;
+    [reset addTarget:self action:resetAction forControlEvents:UIControlEventTouchUpInside];
+
+    UIView *spacer = [UIView new];
+    [spacer setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[icon, heading, spacer, value, reset]];
+    header.axis = UILayoutConstraintAxisHorizontal;
+    header.alignment = UIStackViewAlignmentCenter;
+    header.spacing = 8;
+
     UISlider *slider = [UISlider new];
-    slider.minimumValue = min; slider.maximumValue = max;
-    slider.accessibilityLabel = label;
+    slider.minimumValue = min;
+    slider.maximumValue = max;
+    slider.minimumTrackTintColor = MGAccentColor();
+    slider.accessibilityLabel = title;
     [slider addTarget:self action:@selector(sliderChanged:) forControlEvents:UIControlEventValueChanged];
     [slider addTarget:self action:@selector(finishSlider:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
-    [_stack addArrangedSubview:slider]; return slider;
+    *sliderOut = slider;
+
+    UIStackView *tickRow = [UIStackView new];
+    tickRow.axis = UILayoutConstraintAxisHorizontal;
+    tickRow.distribution = UIStackViewDistributionEqualSpacing;
+    for (NSString *t in ticks) {
+        UILabel *lbl = [UILabel new];
+        lbl.text = t;
+        lbl.font = [UIFont monospacedDigitSystemFontOfSize:10 weight:UIFontWeightMedium];
+        lbl.textColor = UIColor.tertiaryLabelColor;
+        [tickRow addArrangedSubview:lbl];
+    }
+
+    UIStackView *inner = [[UIStackView alloc] initWithArrangedSubviews:@[header, slider, tickRow]];
+    inner.axis = UILayoutConstraintAxisVertical;
+    inner.spacing = 10;
+    inner.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:inner];
+    [NSLayoutConstraint activateConstraints:@[
+        [inner.topAnchor constraintEqualToAnchor:card.topAnchor constant:16],
+        [inner.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14],
+        [inner.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
+        [inner.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16]
+    ]];
+    return card;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
-    _saved = self.song; self.view.backgroundColor = UIColor.systemBackgroundColor;
-    if (self.song[@"id"] && !self.spotifyTrack) self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Edit details" style:UIBarButtonItemStylePlain target:self action:@selector(editDetails)];
-    UIScrollView *scroll = [UIScrollView new]; scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    _saved = self.song;
+    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.title = @"Audio Effects";
+    if (self.song[@"id"] && !self.spotifyTrack) {
+        self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Edit details" style:UIBarButtonItemStylePlain target:self action:@selector(editDetails)];
+    }
+
+    UIScrollView *scroll = [UIScrollView new];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.alwaysBounceVertical = YES;
     [self.view addSubview:scroll];
-    _stack = [UIStackView new]; _stack.axis = UILayoutConstraintAxisVertical;
-    _stack.spacing = 18; _stack.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _stack = [UIStackView new];
+    _stack.axis = UILayoutConstraintAxisVertical;
+    _stack.spacing = 14;
+    _stack.translatesAutoresizingMaskIntoConstraints = NO;
     [scroll addSubview:_stack];
+
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide, *content = scroll.contentLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor], [scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
-        [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor], [scroll.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
-        [_stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:16], [_stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
-        [_stack.topAnchor constraintEqualToAnchor:content.topAnchor constant:20], [_stack.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-20],
-        [_stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-32]]];
-    _credits = [self label]; _credits.textColor = UIColor.secondaryLabelColor;
-    _presets = [[UISegmentedControl alloc] initWithItems:@[@"Original", @"Sped up", @"Slowed", @"Bass +"]];
-    [_presets addTarget:self action:@selector(presetChanged) forControlEvents:UIControlEventValueChanged]; [_stack addArrangedSubview:_presets];
-    _eq=[UIButton buttonWithType:UIButtonTypeSystem];
-    [self rebuildEQMenu]; [_stack addArrangedSubview:_eq];
-    _rateLabel = [self label]; _rate = [self slider:@"Playback speed" minimum:.5 maximum:2];
-    _bassLabel = [self label]; _bass = [self slider:@"Bass boost" minimum:0 maximum:12];
-    _play = [UIButton buttonWithType:UIButtonTypeSystem];
-    [_play.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+        [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+        [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+        [_stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:16],
+        [_stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
+        [_stack.topAnchor constraintEqualToAnchor:content.topAnchor constant:16],
+        [_stack.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-24],
+        [_stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-32]
+    ]];
+
+    // 1. Header Card
+    UIView *headerCard = [self makeCard];
+    MGArtworkTile *art = [MGArtworkTile new];
+    art.translatesAutoresizingMaskIntoConstraints = NO;
+    [art.widthAnchor constraintEqualToConstant:54].active = YES;
+    [art.heightAnchor constraintEqualToConstant:54].active = YES;
+
+    _titleLabel = [UILabel new];
+    _titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
+    _titleLabel.textColor = UIColor.labelColor;
+    _titleLabel.numberOfLines = 2;
+
+    _credits = [UILabel new];
+    _credits.font = [UIFont systemFontOfSize:14 weight:UIFontWeightRegular];
+    _credits.textColor = UIColor.secondaryLabelColor;
+    _credits.numberOfLines = 1;
+
+    UILabel *badge = [UILabel new];
+    BOOL isLocal = self.song[@"id"] != nil;
+    badge.text = isLocal ? @"  Saved on this iPhone  " : @"  Live on Spotify  ";
+    badge.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
+    badge.textColor = MGAccentColor();
+    badge.backgroundColor = [MGAccentColor() colorWithAlphaComponent:0.15];
+    badge.layer.cornerRadius = 9;
+    badge.clipsToBounds = YES;
+    [badge.heightAnchor constraintEqualToConstant:20].active = YES;
+
+    UIStackView *badgeRow = [[UIStackView alloc] initWithArrangedSubviews:@[badge, [UIView new]]];
+    badgeRow.axis = UILayoutConstraintAxisHorizontal;
+
+    UIStackView *meta = [[UIStackView alloc] initWithArrangedSubviews:@[_titleLabel, _credits, badgeRow]];
+    meta.axis = UILayoutConstraintAxisVertical;
+    meta.spacing = 4;
+
+    UIStackView *headerRow = [[UIStackView alloc] initWithArrangedSubviews:@[art, meta]];
+    headerRow.axis = UILayoutConstraintAxisHorizontal;
+    headerRow.alignment = UIStackViewAlignmentCenter;
+    headerRow.spacing = 14;
+    headerRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [headerCard addSubview:headerRow];
+    [NSLayoutConstraint activateConstraints:@[
+        [headerRow.topAnchor constraintEqualToAnchor:headerCard.topAnchor constant:14],
+        [headerRow.bottomAnchor constraintEqualToAnchor:headerCard.bottomAnchor constant:-14],
+        [headerRow.leadingAnchor constraintEqualToAnchor:headerCard.leadingAnchor constant:14],
+        [headerRow.trailingAnchor constraintEqualToAnchor:headerCard.trailingAnchor constant:-14]
+    ]];
+    [_stack addArrangedSubview:headerCard];
+
+    // 2. Quick Speed/Bass Preset Chips
+    UIStackView *quickRow = [UIStackView new];
+    quickRow.axis = UILayoutConstraintAxisHorizontal;
+    quickRow.distribution = UIStackViewDistributionFillEqually;
+    quickRow.spacing = 8;
+    NSArray<NSString *> *quickTitles = @[@"Original", @"Sped up", @"Slowed", @"Bass +"];
+    NSMutableArray<UIButton *> *quickButtons = [NSMutableArray array];
+    for (NSUInteger i = 0; i < quickTitles.count; i++) {
+        UIButton *chip = [self makeChipWithTitle:quickTitles[i] tag:(NSInteger)i action:@selector(quickPresetTapped:) horizontalPadding:6 verticalPadding:10];
+        [quickRow addArrangedSubview:chip];
+        [quickButtons addObject:chip];
+    }
+    _quickButtons = quickButtons;
+    [_stack addArrangedSubview:quickRow];
+
+    // 3. Equalizer Card with live frequency curve + 15 preset chips
+    UIView *eqCard = [self makeCard];
+    UIImageSymbolConfiguration *eqCfg = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold];
+    UIImageView *eqIcon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"waveform" withConfiguration:eqCfg]];
+    eqIcon.tintColor = MGAccentColor();
+    [eqIcon.widthAnchor constraintEqualToConstant:22].active = YES;
+
+    UILabel *eqHeading = [UILabel new];
+    eqHeading.text = @"Equalizer";
+    eqHeading.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    eqHeading.textColor = UIColor.labelColor;
+
+    _eqBadge = [UILabel new];
+    _eqBadge.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    _eqBadge.textColor = MGAccentColor();
+
+    UIView *eqSpacer = [UIView new];
+    [eqSpacer setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    UIStackView *eqHeader = [[UIStackView alloc] initWithArrangedSubviews:@[eqIcon, eqHeading, eqSpacer, _eqBadge]];
+    eqHeader.axis = UILayoutConstraintAxisHorizontal;
+    eqHeader.alignment = UIStackViewAlignmentCenter;
+    eqHeader.spacing = 8;
+
+    _graph = [MGEQGraphView new];
+    [_graph.heightAnchor constraintEqualToConstant:128].active = YES;
+
+    _eqScroll = [UIScrollView new];
+    _eqScroll.showsHorizontalScrollIndicator = NO;
+    UIStackView *eqChipsStack = [UIStackView new];
+    eqChipsStack.axis = UILayoutConstraintAxisHorizontal;
+    eqChipsStack.spacing = 8;
+    eqChipsStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [_eqScroll addSubview:eqChipsStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [eqChipsStack.topAnchor constraintEqualToAnchor:_eqScroll.contentLayoutGuide.topAnchor],
+        [eqChipsStack.bottomAnchor constraintEqualToAnchor:_eqScroll.contentLayoutGuide.bottomAnchor],
+        [eqChipsStack.leadingAnchor constraintEqualToAnchor:_eqScroll.contentLayoutGuide.leadingAnchor],
+        [eqChipsStack.trailingAnchor constraintEqualToAnchor:_eqScroll.contentLayoutGuide.trailingAnchor],
+        [eqChipsStack.heightAnchor constraintEqualToAnchor:_eqScroll.frameLayoutGuide.heightAnchor]
+    ]];
+    NSArray<NSString *> *eqNames = MGEQNames();
+    NSMutableArray<UIButton *> *eqButtons = [NSMutableArray arrayWithCapacity:eqNames.count];
+    for (NSUInteger i = 0; i < eqNames.count; i++) {
+        UIButton *chip = [self makeChipWithTitle:eqNames[i] tag:(NSInteger)i action:@selector(eqChipTapped:) horizontalPadding:14 verticalPadding:8];
+        [eqChipsStack addArrangedSubview:chip];
+        [eqButtons addObject:chip];
+    }
+    _eqButtons = eqButtons;
+    [_eqScroll.heightAnchor constraintEqualToConstant:36].active = YES;
+
+    UIStackView *eqInner = [[UIStackView alloc] initWithArrangedSubviews:@[eqHeader, _graph, _eqScroll]];
+    eqInner.axis = UILayoutConstraintAxisVertical;
+    eqInner.spacing = 12;
+    eqInner.translatesAutoresizingMaskIntoConstraints = NO;
+    [eqCard addSubview:eqInner];
+    [NSLayoutConstraint activateConstraints:@[
+        [eqInner.topAnchor constraintEqualToAnchor:eqCard.topAnchor constant:16],
+        [eqInner.bottomAnchor constraintEqualToAnchor:eqCard.bottomAnchor constant:-16],
+        [eqInner.leadingAnchor constraintEqualToAnchor:eqCard.leadingAnchor constant:16],
+        [eqInner.trailingAnchor constraintEqualToAnchor:eqCard.trailingAnchor constant:-16]
+    ]];
+    [_stack addArrangedSubview:eqCard];
+
+    // 4. Speed Card
+    UIView *speedCard = [self makeSliderCardWithIcon:@"speedometer"
+                                               title:@"Playback Speed"
+                                          valueLabel:&_rateValue
+                                              slider:&_rate
+                                             minimum:0.5f
+                                             maximum:2.0f
+                                               ticks:@[@"0.5×", @"1.0×", @"1.5×", @"2.0×"]
+                                         resetAction:@selector(resetRate)];
+    [_stack addArrangedSubview:speedCard];
+
+    // 5. Bass Card
+    UIView *bassCard = [self makeSliderCardWithIcon:@"speaker.wave.3.fill"
+                                              title:@"Bass Boost"
+                                         valueLabel:&_bassValue
+                                             slider:&_bass
+                                            minimum:0.0f
+                                            maximum:12.0f
+                                              ticks:@[@"0 dB", @"+4 dB", @"+8 dB", @"+12 dB"]
+                                        resetAction:@selector(resetBass)];
+    [_stack addArrangedSubview:bassCard];
+
+    // 6. Local Play Button (for local copies)
+    _play = [UIButton buttonWithType:UIButtonTypeCustom];
+    if (@available(iOS 15.0, *)) {
+        UIButtonConfiguration *playCfg = [UIButtonConfiguration filledButtonConfiguration];
+        playCfg.baseBackgroundColor = MGAccentColor();
+        playCfg.baseForegroundColor = UIColor.whiteColor;
+        playCfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+        playCfg.imagePadding = 8;
+        playCfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *inAttrs) {
+            NSMutableDictionary *out = [inAttrs mutableCopy];
+            out[NSFontAttributeName] = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
+            return out;
+        };
+        _play.configuration = playCfg;
+    } else {
+        _play.backgroundColor = MGAccentColor();
+        [_play setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        _play.tintColor = UIColor.whiteColor;
+        _play.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
+        _play.layer.cornerRadius = 25;
+        _play.layer.cornerCurve = kCACornerCurveContinuous;
+    }
+    [_play.heightAnchor constraintEqualToConstant:50].active = YES;
     [_play addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
-    if (self.song[@"id"]) [_stack addArrangedSubview:_play];
-    else { UILabel *hint=[self label]; hint.text=@"Saved for this track. Effects apply when MangaGlass plays its local copy."; hint.textColor=UIColor.secondaryLabelColor; }
+    if (isLocal) [_stack addArrangedSubview:_play];
+
+    // 7. Reset All Button
+    UIButton *resetAll = [UIButton buttonWithType:UIButtonTypeSystem];
+    [resetAll setTitle:@"Reset all effects" forState:UIControlStateNormal];
+    resetAll.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    resetAll.tintColor = UIColor.systemRedColor;
+    resetAll.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    resetAll.layer.cornerRadius = 16;
+    resetAll.layer.cornerCurve = kCACornerCurveContinuous;
+    [resetAll.heightAnchor constraintEqualToConstant:44].active = YES;
+    [resetAll addTarget:self action:@selector(resetAllEffects) forControlEvents:UIControlEventTouchUpInside];
+    [_stack addArrangedSubview:resetAll];
+
+    // 8. Live Stream Status & Hint
+    _streamStatus = [UILabel new];
+    _streamStatus.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    _streamStatus.textColor = UIColor.secondaryLabelColor;
+    _streamStatus.textAlignment = NSTextAlignmentCenter;
+    _streamStatus.numberOfLines = 0;
+    [_stack addArrangedSubview:_streamStatus];
+
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(playbackChanged:) name:MGSongPlaybackChanged object:nil];
     [self displaySong];
+    [self refreshStreamStatus];
 }
-- (void)rebuildEQMenu {
-    NSArray *names=MGEQNames();
-    NSInteger selected=[self.song[@"eq"] integerValue];
-    if (selected<0 || (NSUInteger)selected>=names.count) selected=0;
-    [_eq setTitle:[@"EQ · " stringByAppendingString:names[selected]] forState:UIControlStateNormal];
-    _eq.showsMenuAsPrimaryAction=YES;
-    NSMutableArray *actions=[NSMutableArray array];
-    __weak typeof(self) weakSelf=self;
-    for (NSUInteger i=0;i<names.count;i++) {
-        UIAction *action=[UIAction actionWithTitle:names[i] image:nil identifier:nil handler:^(__unused UIAction *a){
-            typeof(self) owner=weakSelf; if (!owner) return;
-            NSMutableDictionary *song=[[owner currentEffects] mutableCopy];
-            song[@"eq"]=@(i); [owner saveSong:song]; [MGSongPlayer.shared apply:song]; [owner rebuildEQMenu];
-        }];
-        action.state=i==(NSUInteger)selected ? UIMenuElementStateOn : UIMenuElementStateOff; [actions addObject:action];
-    }
-    _eq.menu=[UIMenu menuWithTitle:@"Equalizer" children:actions];
+- (void)dealloc {
+    [_statusTimer invalidate];
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    MGStreamEndPreview();
 }
 - (void)viewWillAppear:(BOOL)animated {
-    [super viewWillAppear:animated]; [self.navigationController setToolbarHidden:YES animated:animated];
+    [super viewWillAppear:animated];
+    [self.navigationController setToolbarHidden:YES animated:animated];
+    [self refreshStreamStatus];
+    __weak typeof(self) weakSelf = self;
+    _statusTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(__unused NSTimer *t) {
+        [weakSelf refreshStreamStatus];
+    }];
 }
-- (void)viewWillDisappear:(BOOL)animated { [super viewWillDisappear:animated]; [self commitEffectsIfNeeded]; }
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [_statusTimer invalidate];
+    _statusTimer = nil;
+    [self commitEffectsIfNeeded];
+    MGStreamEndPreview();
+}
+- (void)refreshStreamStatus {
+    NSString *live = MGStreamEffectsStatus();
+    NSString *hint = self.song[@"id"]
+        ? @"Saved for this song · applies to local playback and live Spotify."
+        : @"Saved for this track · applies live during Spotify playback.";
+    _streamStatus.text = [NSString stringWithFormat:@"%@\n%@", live, hint];
+}
 - (void)playbackChanged:(NSNotification *)notification {
     (void)notification;
     BOOL playing = [MGSongPlayer.shared.songID isEqual:self.song[@"id"]] && MGSongPlayer.shared.playing;
-    [_play setTitle:playing ? @"Pause" : @"Play" forState:UIControlStateNormal];
+    NSString *title = playing ? @"Pause" : @"Play Local Copy";
+    UIImage *icon = [UIImage systemImageNamed:playing ? @"pause.fill" : @"play.fill"];
+    if (@available(iOS 15.0, *)) {
+        UIButtonConfiguration *cfg = _play.configuration;
+        cfg.title = title;
+        cfg.image = icon;
+        _play.configuration = cfg;
+    } else {
+        [_play setTitle:title forState:UIControlStateNormal];
+        [_play setImage:icon forState:UIControlStateNormal];
+    }
 }
 - (void)displaySong {
-    self.title = self.song[@"title"];
+    _titleLabel.text = self.song[@"title"] ?: @"Untitled";
     NSMutableArray *credits = [NSMutableArray array];
     for (NSString *key in @[@"artist", @"album"]) if ([self.song[key] length]) [credits addObject:self.song[key]];
-    _credits.text = [credits componentsJoinedByString:@"  ·  "]; _credits.hidden = !credits.count;
-    _rate.value = [self.song[@"rate"] floatValue]; _bass.value = [self.song[@"bass"] floatValue];
-    [self displayEffects]; [self rebuildEQMenu]; [self playbackChanged:nil];
+    _credits.text = [credits componentsJoinedByString:@" · "];
+    _credits.hidden = !credits.count;
+    _rate.value = [self.song[@"rate"] floatValue] ?: 1.0f;
+    _bass.value = [self.song[@"bass"] floatValue];
+    [self displayEffects];
+    [self playbackChanged:nil];
 }
 - (void)displayEffects {
-    _rateLabel.text = [NSString stringWithFormat:@"Speed   %.2f×", _rate.value];
-    _bassLabel.text = [NSString stringWithFormat:@"Bass   +%.1f dB", _bass.value];
-    _rate.accessibilityValue = _rateLabel.text; _bass.accessibilityValue = _bassLabel.text;
-    _presets.selectedSegmentIndex = MGMatchingPreset(MGNormalizeEffects(_rate.value, _bass.value));
+    _rateValue.text = [NSString stringWithFormat:@"%.2f×", _rate.value];
+    _bassValue.text = [NSString stringWithFormat:@"+%.1f dB", _bass.value];
+    _rate.accessibilityValue = _rateValue.text;
+    _bass.accessibilityValue = _bassValue.text;
+
+    int quick = MGMatchingPreset(MGNormalizeEffects(_rate.value, _bass.value));
+    for (NSUInteger i = 0; i < _quickButtons.count; i++) {
+        [self styleChip:_quickButtons[i] selected:(NSInteger)i == quick];
+    }
+
+    int eq = (int)[self.song[@"eq"] integerValue];
+    if (eq < 0 || eq >= MGEQPresetCount()) eq = 0;
+    _eqBadge.text = [NSString stringWithUTF8String:MGEQPresetName(eq)];
+    for (NSUInteger i = 0; i < _eqButtons.count; i++) {
+        [self styleChip:_eqButtons[i] selected:(int)i == eq];
+    }
+    _graph.dspSettings = (MGDSPSettings){_rate.value, _bass.value, eq};
+}
+- (void)applyLive:(NSDictionary *)song {
+    [MGSongPlayer.shared apply:song];
+    MGStreamPreview(self.spotifyTrack ?: song[@"captureKey"], song[@"title"], song[@"artist"], song);
 }
 - (void)saveSong:(NSDictionary *)song {
     self.song = song; NSUInteger revision = ++_revision;
-    if (!song[@"id"]) { MGSaveTrackEffects(self.spotifyTrack,song); _saved=song; return; }
+    if (!song[@"id"]) { MGSaveTrackEffects(self.spotifyTrack, song); _saved = song; return; }
     [MGSongStore.shared save:song completion:^(NSError *error) {
-        if (!error) { self->_saved = song; MGSaveTrackEffects(self.spotifyTrack,song); return; }
+        if (!error) { self->_saved = song; MGSaveTrackEffects(self.spotifyTrack ?: song[@"captureKey"], song); return; }
         if (self->_revision == revision) {
-            self.song = self->_saved; [self displaySong]; [MGSongPlayer.shared apply:self.song];
+            self.song = self->_saved; [self displaySong]; [self applyLive:self.song];
             MGMusicError(self, error.localizedDescription);
         }
     }];
@@ -137,14 +634,42 @@ static void MGMusicError(UIViewController *screen, NSString *message) {
 - (void)sliderChanged:(UISlider *)slider {
     MGSongEffects effects = MGNormalizeEffects(_rate.value, _bass.value);
     _rate.value = effects.rate; _bass.value = effects.bass;
-    [self displayEffects]; [MGSongPlayer.shared apply:[self currentEffects]];
+    [self displayEffects];
+    [self applyLive:[self currentEffects]];
     if (!slider.tracking) [self commitEffectsIfNeeded];
 }
 - (void)finishSlider:(UISlider *)slider { (void)slider; [self commitEffectsIfNeeded]; }
-- (void)presetChanged {
-    MGSongEffects effects = MGEffectsForPreset((int)_presets.selectedSegmentIndex);
+- (void)quickPresetTapped:(UIButton *)button {
+    MGSongEffects effects = MGEffectsForPreset((int)button.tag);
     _rate.value = effects.rate; _bass.value = effects.bass;
-    [self displayEffects]; [self commitEffectsIfNeeded]; [MGSongPlayer.shared apply:self.song];
+    [self displayEffects];
+    [self commitEffectsIfNeeded];
+    [self applyLive:self.song];
+}
+- (void)eqChipTapped:(UIButton *)button {
+    NSMutableDictionary *song = [[self currentEffects] mutableCopy];
+    song[@"eq"] = @(button.tag);
+    [self saveSong:song];
+    [self displayEffects];
+    [self applyLive:song];
+    CGRect frame = [button convertRect:button.bounds toView:_eqScroll];
+    [_eqScroll scrollRectToVisible:CGRectInset(frame, -16, 0) animated:YES];
+}
+- (void)resetRate {
+    _rate.value = 1.0f;
+    [self displayEffects]; [self commitEffectsIfNeeded]; [self applyLive:self.song];
+}
+- (void)resetBass {
+    _bass.value = 0.0f;
+    [self displayEffects]; [self commitEffectsIfNeeded]; [self applyLive:self.song];
+}
+- (void)resetAllEffects {
+    _rate.value = 1.0f; _bass.value = 0.0f;
+    NSMutableDictionary *song = [[self currentEffects] mutableCopy];
+    song[@"eq"] = @0;
+    [self saveSong:song];
+    [self displayEffects];
+    [self applyLive:song];
 }
 - (void)toggle {
     NSError *error = nil;

@@ -7,6 +7,7 @@ static NSError *MGSongError(NSString *message) {
 static NSURL *MGMetadataURL(NSURL *folder) { return [folder URLByAppendingPathComponent:@"song.plist"]; }
 
 static NSString *const MGTrackEffectsDefaults = @"com.custom.mangaglass.trackEffects";
+NSString *const MGTrackEffectsChanged = @"com.custom.mangaglass.trackEffectsChanged";
 
 NSString *MGSpotifyTrackKey(id value) {
     if ([value isKindOfClass:NSURL.class]) value=[value absoluteString];
@@ -48,6 +49,11 @@ void MGSaveTrackEffects(NSString *track, NSDictionary *song) {
         @"artist":song[@"captureArtist"] ?: song[@"artist"] ?: @"", @"rate":song[@"rate"] ?: @1,
         @"bass":song[@"bass"] ?: @0, @"eq":song[@"eq"] ?: @0};
     [defaults setObject:all forKey:MGTrackEffectsDefaults];
+    void (^notify)(void) = ^{
+        [NSNotificationCenter.defaultCenter postNotificationName:MGTrackEffectsChanged object:nil userInfo:@{@"track":identifier}];
+    };
+    if (NSThread.isMainThread) notify();
+    else dispatch_async(dispatch_get_main_queue(), notify);
 }
 NSDictionary *MGFindCapturedTrack(NSArray<NSDictionary *> *songs, NSString *track, NSString *title, NSString *artist) {
     NSString *identifier=MGSpotifyTrackKey(track);

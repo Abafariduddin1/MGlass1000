@@ -1,19 +1,26 @@
 #import "MGSongPlayer.h"
+#import "MGAudioDSP.h"
 #import "MGSongStore.h"
+#import "MGStreamEffects.h"
 #import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import "MGSongEffects.h"
+#include <math.h>
 #include <stdlib.h>
 
 NSArray<NSString *> *MGEQNames(void) {
-    return @[@"Flat",@"Vocal Boost",@"Treble Boost",@"Treble Reducer",@"Bass Boost",@"Bass Reducer",@"V-Shape",@"Warm / Acoustic",@"Spoken Word"];
+    static NSArray<NSString *> *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        int count = MGEQPresetCount();
+        NSMutableArray<NSString *> *list = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
+        for (int i = 0; i < count; i++) {
+            [list addObject:[NSString stringWithUTF8String:MGEQPresetName(i)]];
+        }
+        names = [list copy];
+    });
+    return names;
 }
-static const float frequencies[] = {32,64,125,250,500,1000,2000,4000,8000,16000};
-static const float gains[][10] = {
-    {0}, {-2,-2,-1,0,1,3,4,3,1,0}, {0,0,0,0,0,1,2,4,5,6},
-    {0,0,0,0,0,0,-1,-3,-4,-5}, {5,6,4,0,-1,0,0,0,0,0},
-    {-6,-5,-3,-1,0,0,0,0,0,0}, {5,4,2,-1,-2,-1,1,3,4,5},
-    {1,2,2,1,0,0,-1,-1,2,3}, {-6,-5,-3,-1,1,3,4,2,-2,-3}
-};
 
 NSString *const MGSongPlaybackChanged = @"com.custom.mangaglass.playbackChanged";
 
@@ -23,6 +30,7 @@ NSString *const MGSongPlaybackChanged = @"com.custom.mangaglass.playbackChanged"
     AVAudioPlayerNode *_node;
     AVAudioUnitVarispeed *_speed;
     AVAudioUnitEQ *_eq;
+    AVAudioUnitEffect *_limiter;
     NSUInteger _generation;
     NSArray<NSDictionary *> *_queue;
     NSUInteger _position;
@@ -61,29 +69,41 @@ NSString *const MGSongPlaybackChanged = @"com.custom.mangaglass.playbackChanged"
     [NSNotificationCenter.defaultCenter removeObserver:self name:AVAudioEngineConfigurationChangeNotification object:_engine];
     [_node stop];
     [_engine stop];
-    _engine = nil; _node = nil; _file = nil; _speed = nil; _eq = nil; _songID = nil; _currentSong=nil;
+    _engine = nil; _node = nil; _file = nil; _speed = nil; _eq = nil; _limiter = nil; _songID = nil; _currentSong=nil;
     [self notify];
 }
 - (void)apply:(NSDictionary *)song {
     if (![_songID isEqual:song[@"id"]]) return;
     MGSongEffects effects = MGNormalizeEffects([song[@"rate"] floatValue], [song[@"bass"] floatValue]);
+    int preset = (int)[song[@"eq"] integerValue];
+    if (preset < 0 || preset >= MGEQPresetCount()) preset = 0;
+    MGDSPSettings settings = MGDSPNormalize((MGDSPSettings){effects.rate, effects.bass, preset});
     _currentSong=[song copy];
     if (_queue.count && [_queue[_position][@"id"] isEqual:song[@"id"]]) {
         NSMutableArray *updated=[_queue mutableCopy]; updated[_position]=_currentSong; _queue=[updated copy];
     }
-    _speed.rate = effects.rate;
-    _speed.bypass = effects.rate == 1;
-    NSInteger preset=[song[@"eq"] integerValue];
-    if (preset<0 || preset>8) preset=0;
-    float headroom=effects.bass;
-    for (NSUInteger i=0;i<10;i++) {
-        AVAudioUnitEQFilterParameters *band=_eq.bands[i];
-        band.gain=gains[preset][i]; band.bypass=band.gain==0 || frequencies[i]>=_file.processingFormat.sampleRate/2;
-        if (!band.bypass) headroom+=MAX(0,band.gain);
+    _speed.rate = settings.rate;
+    _speed.bypass = fabsf(settings.rate - 1.0f) < 0.001f;
+    double sampleRate = _file.processingFormat.sampleRate;
+    if (!(sampleRate > 1000.0)) sampleRate = 44100.0;
+    for (int i = 0; i < MG_EQ_BANDS; i++) {
+        AVAudioUnitEQFilterParameters *band = _eq.bands[(NSUInteger)i];
+        float gain = MGEQPresetGain(settings.eq, i);
+        band.gain = gain;
+        band.bypass = fabsf(gain) < 0.01f || MGEQBandFrequency(i) >= (float)(0.45 * sampleRate);
     }
-    _eq.bands.lastObject.gain=effects.bass;
-    _eq.globalGain=-headroom;
-    _eq.bypass=preset==0 && effects.bass==0;
+    float bFreq[3], bGain[3], bBW[3];
+    MGDSPBassFilters(settings.bass, bFreq, bGain, bBW);
+    for (int i = 0; i < 3; i++) {
+        AVAudioUnitEQFilterParameters *band = _eq.bands[(NSUInteger)(MG_EQ_BANDS + i)];
+        band.frequency = bFreq[i];
+        band.gain = bGain[i];
+        band.bandwidth = bBW[i];
+        band.bypass = fabsf(bGain[i]) < 0.01f;
+    }
+    _eq.globalGain = MGDSPPreampDB(settings, sampleRate);
+    _eq.bypass = (settings.eq == 0 && settings.bass < 0.05f);
+    _limiter.bypass = _eq.bypass;
 }
 - (BOOL)toggle:(NSDictionary *)song error:(NSError **)error {
     if ([_songID isEqual:song[@"id"]]) {
@@ -124,26 +144,31 @@ NSString *const MGSongPlaybackChanged = @"com.custom.mangaglass.playbackChanged"
     AVAudioFile *file = [[AVAudioFile alloc] initForReading:url error:error];
     if (!file) return NO;
     AVAudioEngine *engine = [AVAudioEngine new];
+    MGStreamMarkPrivateEngine(engine);
     AVAudioFormat *output = [engine.outputNode outputFormatForBus:0];
     if (output.sampleRate <= 0 || !output.channelCount) {
         if (error) *error = [NSError errorWithDomain:@"MangaGlass.Audio" code:1 userInfo:@{NSLocalizedDescriptionKey:@"Connect an audio output and try again."}];
         return NO;
     }
     _engine = engine; _file = file; _node = [AVAudioPlayerNode new];
-    _speed = [AVAudioUnitVarispeed new]; _eq = [[AVAudioUnitEQ alloc] initWithNumberOfBands:11];
-    [_engine attachNode:_node]; [_engine attachNode:_speed]; [_engine attachNode:_eq];
+    _speed = [AVAudioUnitVarispeed new]; _eq = [[AVAudioUnitEQ alloc] initWithNumberOfBands:MG_DSP_FILTERS];
+    AudioComponentDescription limDesc = {kAudioUnitType_Effect, kAudioUnitSubType_PeakLimiter, kAudioUnitManufacturer_Apple, 0, 0};
+    _limiter = [[AVAudioUnitEffect alloc] initWithAudioComponentDescription:limDesc];
+    [_engine attachNode:_node]; [_engine attachNode:_speed]; [_engine attachNode:_eq]; [_engine attachNode:_limiter];
     AVAudioFormat *format = _file.processingFormat;
     [_engine connect:_node to:_speed format:format];
     [_engine connect:_speed to:_eq format:format];
-    [_engine connect:_eq to:_engine.mainMixerNode format:format];
-    for (NSUInteger i=0;i<10;i++) {
-        AVAudioUnitEQFilterParameters *frequencyBand=_eq.bands[i];
-        frequencyBand.filterType=AVAudioUnitEQFilterTypeParametric;
-        frequencyBand.frequency=frequencies[i]; frequencyBand.bandwidth=1;
+    [_engine connect:_eq to:_limiter format:format];
+    [_engine connect:_limiter to:_engine.mainMixerNode format:format];
+    for (int i = 0; i < MG_EQ_BANDS; i++) {
+        AVAudioUnitEQFilterParameters *frequencyBand = _eq.bands[(NSUInteger)i];
+        frequencyBand.filterType = AVAudioUnitEQFilterTypeParametric;
+        frequencyBand.frequency = MGEQBandFrequency(i);
+        frequencyBand.bandwidth = 1.0f;
     }
-    AVAudioUnitEQFilterParameters *band = _eq.bands.lastObject;
-    band.filterType = AVAudioUnitEQFilterTypeLowShelf;
-    band.frequency = 140; band.bypass = NO;
+    _eq.bands[MG_EQ_BANDS].filterType = AVAudioUnitEQFilterTypeLowShelf;
+    _eq.bands[MG_EQ_BANDS + 1].filterType = AVAudioUnitEQFilterTypeParametric;
+    _eq.bands[MG_EQ_BANDS + 2].filterType = AVAudioUnitEQFilterTypeParametric;
     _songID = [song[@"id"] copy];
     [self apply:song];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(configurationChanged:) name:AVAudioEngineConfigurationChangeNotification object:_engine];
