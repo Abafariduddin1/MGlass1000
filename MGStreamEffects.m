@@ -3,12 +3,15 @@
 #import "MGAudioDSP.h"
 #import "MGOfflineCapture.h"
 #import "MGRebind.h"
+#import "MGSettings.h"
 #import "MGSongPlayer.h"
 #import "MGSongStore.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <MediaPlayer/MediaPlayer.h>
+#import <Network/Network.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #import <pthread.h>
 #import <stdatomic.h>
@@ -37,6 +40,36 @@ static MGStreamControl MGControl = {
 
 // 0 = none, 1 = AudioUnit/AUGraph, 2 = AudioQueue, 3 = AVAudioEngine
 static _Atomic int MGActiveBackend = 0;
+
+// Direct silent capture sink (clean pre-DSP audio handed off from audio taps).
+static pthread_mutex_t MGCaptureSinkLock = PTHREAD_MUTEX_INITIALIZER;
+static MGStreamCaptureSink MGCaptureSinkFn = NULL;
+static void *MGCaptureSinkCtx = NULL;
+static _Atomic bool MGCaptureSinkActive = false;
+static _Atomic bool MGCaptureMuteSpeakers = false;
+
+BOOL MGStreamTapAvailable(void) {
+    int backend = atomic_load_explicit(&MGActiveBackend, memory_order_relaxed);
+    return backend == 1 || backend == 2;
+}
+
+void MGStreamSetCaptureSink(MGStreamCaptureSink sink, void *ctx, BOOL muteSpeakers) {
+    pthread_mutex_lock(&MGCaptureSinkLock);
+    MGCaptureSinkFn = sink;
+    MGCaptureSinkCtx = ctx;
+    atomic_store_explicit(&MGCaptureSinkActive, sink != NULL, memory_order_release);
+    atomic_store_explicit(&MGCaptureMuteSpeakers, (sink != NULL && muteSpeakers) ? true : false, memory_order_release);
+    pthread_mutex_unlock(&MGCaptureSinkLock);
+}
+
+static void MGDeliverCaptureFrames(float *const *planar, int channels, double sampleRate, size_t frames) {
+    if (!atomic_load_explicit(&MGCaptureSinkActive, memory_order_acquire)) return;
+    if (pthread_mutex_trylock(&MGCaptureSinkLock) != 0) return;
+    MGStreamCaptureSink fn = MGCaptureSinkFn;
+    void *ctx = MGCaptureSinkCtx;
+    if (fn && planar && frames > 0) fn(ctx, planar, channels, sampleRate, frames);
+    pthread_mutex_unlock(&MGCaptureSinkLock);
+}
 
 static void MGWriteControl(MGDSPSettings settings, bool muted, bool bypass) {
     settings = MGDSPNormalize(settings);
@@ -213,6 +246,7 @@ static pthread_mutex_t MGAUTapLock = PTHREAD_MUTEX_INITIALIZER;
 static MGAUTap *MGAUTapList = NULL;
 
 static OSStatus (*MGOrigAudioUnitSetProperty)(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, const void *, UInt32) = NULL;
+static OSStatus (*MGOrigAudioOutputUnitStart)(AudioUnit) = NULL;
 static OSStatus (*MGOrigAUGraphSetNodeInputCallback)(AUGraph, AUNode, UInt32, const AURenderCallbackStruct *) = NULL;
 
 static MGAUTap *MGAUTapCreate(AudioUnit unit, AudioUnitElement bus, AUGraph graph, AUNode node, AURenderCallback proc, void *refCon) {
@@ -244,9 +278,18 @@ static MGAUTap *MGAUTapCreate(AudioUnit unit, AudioUnitElement bus, AUGraph grap
     return tap;
 }
 
+static bool MGAUIsTapped(AudioUnit unit, AudioUnitElement bus) {
+    pthread_mutex_lock(&MGAUTapLock);
+    bool found = false;
+    for (MGAUTap *cur = MGAUTapList; cur; cur = cur->next) {
+        if (cur->unit == unit && cur->bus == bus) { found = true; break; }
+    }
+    pthread_mutex_unlock(&MGAUTapLock);
+    return found;
+}
+
 static void MGAURegisterTap(MGAUTap *tap) {
     pthread_mutex_lock(&MGAUTapLock);
-    // Remove matching older tap from active lookup (intentionally leaked for RT-safety).
     MGAUTap **cursor = &MGAUTapList;
     while (*cursor) {
         MGAUTap *cur = *cursor;
@@ -307,9 +350,30 @@ static OSStatus MGTapRender(void *inRefCon,
     MGDSPSettings settings;
     bool muted = false, bypass = true;
     MGReadControl(&settings, &muted, &bypass);
+    bool capturing = atomic_load_explicit(&MGCaptureSinkActive, memory_order_acquire);
+    bool silentCapture = capturing && atomic_load_explicit(&MGCaptureMuteSpeakers, memory_order_acquire);
+
+    if (capturing && !muted) {
+        tap->pullTimeValid = false;
+        MGResamplerReset(&tap->resampler);
+        OSStatus err = tap->origProc(tap->origRefCon, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, ioData);
+        if (err != noErr) return err;
+        bool isFloat = false, interleaved = false;
+        if (inNumberFrames > 0 && inNumberFrames <= MG_TAP_SCRATCH_FRAMES &&
+            MGAUTapLoadFormat(tap) && MGFormatSupported(&tap->format, &isFloat, &interleaved)) {
+            int channels = (int)tap->format.mChannelsPerFrame;
+            if (MGUnpackBufferList(ioData, channels, inNumberFrames, isFloat, interleaved, tap->scratch)) {
+                MGDeliverCaptureFrames(tap->scratch, channels, tap->format.mSampleRate, inNumberFrames);
+            }
+        }
+        if (silentCapture) {
+            MGZeroBufferList(ioData);
+            if (ioActionFlags) *ioActionFlags |= kAudioUnitRenderAction_OutputIsSilence;
+        }
+        return noErr;
+    }
 
     if (muted) {
-        // Still pull so the host graph doesn't stall, then silence output.
         OSStatus err = tap->origProc(tap->origRefCon, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, ioData);
         MGZeroBufferList(ioData);
         if (ioActionFlags) *ioActionFlags |= kAudioUnitRenderAction_OutputIsSilence;
@@ -350,7 +414,6 @@ static OSStatus MGTapRender(void *inRefCon,
         return noErr;
     }
 
-    // Varispeed pull-model resampling.
     if (!tap->pullTimeValid) {
         tap->pullSampleTime = inTimeStamp ? inTimeStamp->mSampleTime : 0.0;
         tap->pullTimeValid = true;
@@ -453,6 +516,25 @@ static OSStatus MGHookAudioUnitSetProperty(AudioUnit inUnit,
     return MGOrigAudioUnitSetProperty(inUnit, inID, inScope, inElement, inData, inDataSize);
 }
 
+static OSStatus MGHookAudioOutputUnitStart(AudioUnit ci) {
+    if (ci && MGShouldTapAudioUnit(ci) && !MGAUIsTapped(ci, 0) && MGOrigAudioUnitSetProperty) {
+        AURenderCallbackStruct existing;
+        memset(&existing, 0, sizeof(existing));
+        UInt32 sz = sizeof(existing);
+        if (AudioUnitGetProperty(ci, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &existing, &sz) == noErr &&
+            existing.inputProc && existing.inputProc != MGTapRender) {
+            MGAUTap *tap = MGAUTapCreate(ci, 0, NULL, 0, existing.inputProc, existing.inputProcRefCon);
+            if (tap) {
+                MGAURegisterTap(tap);
+                AURenderCallbackStruct wrapped = {MGTapRender, tap};
+                MGOrigAudioUnitSetProperty(ci, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &wrapped, sizeof(wrapped));
+            }
+        }
+    }
+    if (!MGOrigAudioOutputUnitStart) return -1;
+    return MGOrigAudioOutputUnitStart(ci);
+}
+
 static OSStatus MGHookAUGraphSetNodeInputCallback(AUGraph inGraph,
                                                   AUNode inDestNode,
                                                   UInt32 inDestInputNumber,
@@ -488,6 +570,8 @@ static pthread_mutex_t MGAQLock = PTHREAD_MUTEX_INITIALIZER;
 static MGAQTap *MGAQList = NULL;
 
 static OSStatus (*MGOrigAudioQueueNewOutput)(const AudioStreamBasicDescription *, AudioQueueOutputCallback, void *, CFRunLoopRef, CFStringRef, UInt32, AudioQueueRef *) = NULL;
+static OSStatus (*MGOrigAudioQueueNewOutputWithDispatchQueue)(AudioQueueRef *, const AudioStreamBasicDescription *, UInt32, dispatch_queue_t, AudioQueueOutputCallbackBlock) = NULL;
+static OSStatus (*MGOrigAudioQueueStart)(AudioQueueRef, const AudioTimeStamp *) = NULL;
 static OSStatus (*MGOrigAudioQueueDispose)(AudioQueueRef, Boolean) = NULL;
 
 static void MGAQTapCallback(void *inClientData,
@@ -506,16 +590,29 @@ static void MGAQTapCallback(void *inClientData,
     MGDSPSettings settings;
     bool muted = false, bypass = true;
     MGReadControl(&settings, &muted, &bypass);
+    bool capturing = atomic_load_explicit(&MGCaptureSinkActive, memory_order_acquire);
+    bool silentCapture = capturing && atomic_load_explicit(&MGCaptureMuteSpeakers, memory_order_acquire);
+
+    UInt32 frames = *outNumberFrames;
+    bool isFloat = false, interleaved = false;
+    bool canProcess = frames <= MG_TAP_SCRATCH_FRAMES && MGFormatSupported(&tap->format, &isFloat, &interleaved);
+
+    if (capturing && !muted) {
+        if (canProcess) {
+            int channels = (int)tap->format.mChannelsPerFrame;
+            if (MGUnpackBufferList(ioData, channels, frames, isFloat, interleaved, tap->scratch)) {
+                MGDeliverCaptureFrames(tap->scratch, channels, tap->format.mSampleRate, frames);
+            }
+        }
+        if (silentCapture) MGZeroBufferList(ioData);
+        return;
+    }
 
     if (muted) {
         MGZeroBufferList(ioData);
         return;
     }
-    if (bypass || MGDSPIsNeutral(settings)) return;
-
-    UInt32 frames = *outNumberFrames;
-    bool isFloat = false, interleaved = false;
-    if (frames > MG_TAP_SCRATCH_FRAMES || !MGFormatSupported(&tap->format, &isFloat, &interleaved)) return;
+    if (bypass || MGDSPIsNeutral(settings) || !canProcess) return;
 
     int channels = (int)tap->format.mChannelsPerFrame;
     double sampleRate = tap->format.mSampleRate;
@@ -545,6 +642,47 @@ static void MGUpdateAllAudioQueues(MGDSPSettings settings, bool bypass) {
     pthread_mutex_unlock(&MGAQLock);
 }
 
+static void MGAQAttachTapIfNeeded(AudioQueueRef q) {
+    if (!q) return;
+    pthread_mutex_lock(&MGAQLock);
+    for (MGAQTap *cur = MGAQList; cur; cur = cur->next) {
+        if (cur->queue == q) { pthread_mutex_unlock(&MGAQLock); return; }
+    }
+    pthread_mutex_unlock(&MGAQLock);
+
+    UInt32 enable = 1;
+    AudioQueueSetProperty(q, kAudioQueueProperty_EnableTimePitch, &enable, sizeof(enable));
+    UInt32 algo = kAudioQueueTimePitchAlgorithm_Spectral;
+    AudioQueueSetProperty(q, kAudioQueueProperty_TimePitchAlgorithm, &algo, sizeof(algo));
+
+    MGAQTap *tap = calloc(1, sizeof(MGAQTap));
+    if (!tap) return;
+    tap->scratchStorage = calloc((size_t)MG_DSP_MAX_CHANNELS * MG_TAP_SCRATCH_FRAMES, sizeof(float));
+    if (!tap->scratchStorage) { free(tap); return; }
+    for (int c = 0; c < MG_DSP_MAX_CHANNELS; c++) {
+        tap->scratch[c] = tap->scratchStorage + (size_t)c * MG_TAP_SCRATCH_FRAMES;
+    }
+    tap->queue = q;
+    UInt32 maxFrames = 0;
+    AudioStreamBasicDescription procFmt;
+    memset(&procFmt, 0, sizeof(procFmt));
+    if (AudioQueueProcessingTapNew(q, MGAQTapCallback, tap, kAudioQueueProcessingTap_PreEffects,
+                                   &maxFrames, &procFmt, &tap->tapRef) == noErr) {
+        tap->format = procFmt;
+        pthread_mutex_lock(&MGAQLock);
+        tap->next = MGAQList;
+        MGAQList = tap;
+        pthread_mutex_unlock(&MGAQLock);
+        MGDSPSettings settings;
+        bool muted = false, bypass = true;
+        MGReadControl(&settings, &muted, &bypass);
+        MGApplyRateToAudioQueue(q, settings, bypass);
+    } else {
+        free(tap->scratchStorage);
+        free(tap);
+    }
+}
+
 static OSStatus MGHookAudioQueueNewOutput(const AudioStreamBasicDescription *inFormat,
                                           AudioQueueOutputCallback inCallbackProc,
                                           void *inUserData,
@@ -554,45 +692,25 @@ static OSStatus MGHookAudioQueueNewOutput(const AudioStreamBasicDescription *inF
                                           AudioQueueRef *outAQ) {
     if (!MGOrigAudioQueueNewOutput) return -1;
     OSStatus err = MGOrigAudioQueueNewOutput(inFormat, inCallbackProc, inUserData, inCallbackRunLoop, inCallbackRunLoopMode, inFlags, outAQ);
-    if (err != noErr || !outAQ || !*outAQ) return err;
-
-    AudioQueueRef q = *outAQ;
-    UInt32 enable = 1;
-    AudioQueueSetProperty(q, kAudioQueueProperty_EnableTimePitch, &enable, sizeof(enable));
-    UInt32 algo = kAudioQueueTimePitchAlgorithm_Spectral;
-    AudioQueueSetProperty(q, kAudioQueueProperty_TimePitchAlgorithm, &algo, sizeof(algo));
-
-    MGAQTap *tap = calloc(1, sizeof(MGAQTap));
-    if (tap) {
-        tap->scratchStorage = calloc((size_t)MG_DSP_MAX_CHANNELS * MG_TAP_SCRATCH_FRAMES, sizeof(float));
-        if (!tap->scratchStorage) {
-            free(tap);
-            return err;
-        }
-        for (int c = 0; c < MG_DSP_MAX_CHANNELS; c++) {
-            tap->scratch[c] = tap->scratchStorage + (size_t)c * MG_TAP_SCRATCH_FRAMES;
-        }
-        tap->queue = q;
-        UInt32 maxFrames = 0;
-        AudioStreamBasicDescription procFmt;
-        memset(&procFmt, 0, sizeof(procFmt));
-        if (AudioQueueProcessingTapNew(q, MGAQTapCallback, tap, kAudioQueueProcessingTap_PreEffects,
-                                       &maxFrames, &procFmt, &tap->tapRef) == noErr) {
-            tap->format = procFmt;
-            pthread_mutex_lock(&MGAQLock);
-            tap->next = MGAQList;
-            MGAQList = tap;
-            pthread_mutex_unlock(&MGAQLock);
-            MGDSPSettings settings;
-            bool muted = false, bypass = true;
-            MGReadControl(&settings, &muted, &bypass);
-            MGApplyRateToAudioQueue(q, settings, bypass);
-        } else {
-            free(tap->scratchStorage);
-            free(tap);
-        }
-    }
+    if (err == noErr && outAQ && *outAQ) MGAQAttachTapIfNeeded(*outAQ);
     return err;
+}
+
+static OSStatus MGHookAudioQueueNewOutputWithDispatchQueue(AudioQueueRef *outAQ,
+                                                           const AudioStreamBasicDescription *inFormat,
+                                                           UInt32 inFlags,
+                                                           dispatch_queue_t inCallbackDispatchQueue,
+                                                           AudioQueueOutputCallbackBlock inCallbackBlock) {
+    if (!MGOrigAudioQueueNewOutputWithDispatchQueue) return -1;
+    OSStatus err = MGOrigAudioQueueNewOutputWithDispatchQueue(outAQ, inFormat, inFlags, inCallbackDispatchQueue, inCallbackBlock);
+    if (err == noErr && outAQ && *outAQ) MGAQAttachTapIfNeeded(*outAQ);
+    return err;
+}
+
+static OSStatus MGHookAudioQueueStart(AudioQueueRef inAQ, const AudioTimeStamp *inStartTime) {
+    if (inAQ) MGAQAttachTapIfNeeded(inAQ);
+    if (!MGOrigAudioQueueStart) return -1;
+    return MGOrigAudioQueueStart(inAQ, inStartTime);
 }
 
 static OSStatus MGHookAudioQueueDispose(AudioQueueRef inAQ, Boolean inImmediate) {
@@ -601,7 +719,7 @@ static OSStatus MGHookAudioQueueDispose(AudioQueueRef inAQ, Boolean inImmediate)
         MGAQTap **cursor = &MGAQList;
         while (*cursor) {
             if ((*cursor)->queue == inAQ) {
-                *cursor = (*cursor)->next; // intentionally leaked for callback safety
+                *cursor = (*cursor)->next;
                 continue;
             }
             cursor = &(*cursor)->next;
@@ -788,7 +906,70 @@ static void MGInstallEngineSwizzle(void) {
     if (m5) MGOrigEngineConnect5 = (void (*)(id, SEL, AVAudioNode *, AVAudioNode *, AVAudioNodeBus, AVAudioNodeBus, AVAudioFormat *))method_setImplementation(m5, (IMP)MGSwizzledConnect5);
 }
 
-#pragma mark - Spotify Mini-Player Detection & Playback Arbitration
+#pragma mark - MPRemoteCommand Pause Interception
+
+typedef MPRemoteCommandHandlerStatus (^MGRemoteHandlerBlock)(MPRemoteCommandEvent *);
+
+@interface MGPauseTargetRecord : NSObject
+@property (nonatomic, weak) id target;
+@property (nonatomic) SEL action;
+@property (nonatomic, copy) MGRemoteHandlerBlock handler;
+@end
+@implementation MGPauseTargetRecord
+@end
+
+static NSMutableArray<MGPauseTargetRecord *> *MGPauseTargets = nil;
+static void (*MGOrigAddTargetAction)(id, SEL, id, SEL) = NULL;
+static id (*MGOrigAddTargetHandler)(id, SEL, MGRemoteHandlerBlock) = NULL;
+
+static void MGRecordRemoteTarget(MPRemoteCommand *cmd, id target, SEL action, MGRemoteHandlerBlock handler) {
+    MPRemoteCommandCenter *center = MPRemoteCommandCenter.sharedCommandCenter;
+    if (cmd != center.pauseCommand) return;
+    if (!MGPauseTargets) MGPauseTargets = [NSMutableArray array];
+    MGPauseTargetRecord *rec = [MGPauseTargetRecord new];
+    rec.target = target;
+    rec.action = action;
+    rec.handler = handler;
+    [MGPauseTargets addObject:rec];
+}
+
+static void MGSwizzledAddTargetAction(MPRemoteCommand *self, SEL _cmd, id target, SEL action) {
+    if (target && action) MGRecordRemoteTarget(self, target, action, nil);
+    if (MGOrigAddTargetAction) MGOrigAddTargetAction(self, _cmd, target, action);
+}
+
+static id MGSwizzledAddTargetHandler(MPRemoteCommand *self, SEL _cmd, MGRemoteHandlerBlock handler) {
+    if (handler) MGRecordRemoteTarget(self, nil, NULL, handler);
+    return MGOrigAddTargetHandler ? MGOrigAddTargetHandler(self, _cmd, handler) : nil;
+}
+
+static void MGInstallRemoteCommandSwizzle(void) {
+    Class cls = MPRemoteCommand.class;
+    Method m1 = class_getInstanceMethod(cls, @selector(addTarget:action:));
+    if (m1) MGOrigAddTargetAction = (void (*)(id, SEL, id, SEL))method_setImplementation(m1, (IMP)MGSwizzledAddTargetAction);
+    Method m2 = class_getInstanceMethod(cls, @selector(addTargetWithHandler:));
+    if (m2) MGOrigAddTargetHandler = (id (*)(id, SEL, MGRemoteHandlerBlock))method_setImplementation(m2, (IMP)MGSwizzledAddTargetHandler);
+}
+
+static BOOL MGInvokeCapturedSpotifyPause(void) {
+    BOOL invoked = NO;
+    for (MGPauseTargetRecord *rec in [MGPauseTargets copy]) {
+        @try {
+            if (rec.handler) {
+                rec.handler(nil);
+                invoked = YES;
+            } else if (rec.target && rec.action && [rec.target respondsToSelector:rec.action]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(rec.target, rec.action, nil);
+                invoked = YES;
+            }
+        } @catch (NSException *ignored) {
+            (void)ignored;
+        }
+    }
+    return invoked;
+}
+
+#pragma mark - Structural Spotify Mini-Player Detection & UI Pause Fallback
 
 static BOOL MGIsMangaGlassView(UIView *view) {
     for (UIView *cur = view; cur; cur = cur.superview) {
@@ -797,23 +978,44 @@ static BOOL MGIsMangaGlassView(UIView *view) {
     return NO;
 }
 
-static UIView *MGFindSpotifyMiniPlayerView(UIWindow *window) {
+static BOOL MGIsPauseControl(UIControl *control) {
+    NSString *label = control.accessibilityLabel.lowercaseString ?: @"";
+    NSString *ident = control.accessibilityIdentifier.lowercaseString ?: @"";
+    if ([label isEqualToString:@"pause"]) return YES;
+    if (([label containsString:@"pause"] || [ident containsString:@"pause"]) &&
+        ![label containsString:@"play"] && ![ident containsString:@"autoplay"]) return YES;
+    return NO;
+}
+
+static BOOL MGIsPlayOrPauseControl(UIControl *control) {
+    if (MGIsPauseControl(control)) return YES;
+    NSString *label = control.accessibilityLabel.lowercaseString ?: @"";
+    NSString *ident = control.accessibilityIdentifier.lowercaseString ?: @"";
+    if ([label isEqualToString:@"play"]) return YES;
+    if ([ident containsString:@"playpause"] || [ident containsString:@"play_pause"]) return YES;
+    return NO;
+}
+
+static UIView *MGFindSpotifyMiniPlayerView(UIWindow *window, CGFloat dockTop) {
     if (!window) return nil;
     CGSize size = window.bounds.size;
     if (size.width <= 0 || size.height <= 0) return nil;
+    CGFloat maxBottom = dockTop > 0 ? dockTop + 22 : size.height;
+
+    // Pass 1: class-name match
     NSMutableArray<UIView *> *queue = [window.subviews mutableCopy];
     UIView *best = nil;
     CGFloat bestMinY = CGFLOAT_MAX;
-    for (NSUInteger i = 0; i < queue.count && i < 500; i++) {
+    for (NSUInteger i = 0; i < queue.count && i < 600; i++) {
         UIView *view = queue[i];
         if (view.hidden || view.alpha < 0.05 || MGIsMangaGlassView(view)) continue;
         NSString *name = NSStringFromClass(view.class).lowercaseString;
         BOOL matches = [name containsString:@"nowplayingbar"] || [name containsString:@"miniplayer"] ||
-                       [name containsString:@"nowplayingmini"];
+                       [name containsString:@"nowplayingmini"] || [name containsString:@"playerbar"];
         if (matches) {
             CGRect rect = [view convertRect:view.bounds toView:window];
-            if (rect.size.width > size.width * 0.6 && rect.size.height >= 40 && rect.size.height <= 100 &&
-                CGRectGetMidY(rect) > size.height * 0.55 && CGRectGetMaxY(rect) <= size.height + 2) {
+            if (rect.size.width > size.width * 0.65 && rect.size.height >= 40 && rect.size.height <= 104 &&
+                CGRectGetMidY(rect) > size.height * 0.55 && CGRectGetMaxY(rect) <= maxBottom) {
                 if (CGRectGetMinY(rect) < bestMinY) {
                     bestMinY = CGRectGetMinY(rect);
                     best = view;
@@ -821,17 +1023,54 @@ static UIView *MGFindSpotifyMiniPlayerView(UIWindow *window) {
                 continue;
             }
         }
-        if (![view isKindOfClass:UIImageView.class] && queue.count < 500) {
+        if (![view isKindOfClass:UIImageView.class] && queue.count < 600) {
             [queue addObjectsFromArray:view.subviews];
         }
     }
-    return best;
+    if (best) return best;
+
+    // Pass 2: structural search — locate a Play/Pause button in the lower bar region
+    // and walk up to its full-width mini-player container.
+    NSMutableArray<UIView *> *scan = [window.subviews mutableCopy];
+    for (NSUInteger i = 0; i < scan.count && i < 800; i++) {
+        UIView *view = scan[i];
+        if (view.hidden || view.alpha < 0.05 || MGIsMangaGlassView(view)) continue;
+        if ([view isKindOfClass:UIControl.class] && MGIsPlayOrPauseControl((UIControl *)view)) {
+            CGRect btnRect = [view convertRect:view.bounds toView:window];
+            if (CGRectGetMidY(btnRect) > size.height * 0.62 && CGRectGetMidY(btnRect) <= maxBottom &&
+                btnRect.size.width >= 20 && btnRect.size.height >= 20) {
+                for (UIView *anc = view.superview; anc && anc != window; anc = anc.superview) {
+                    if (MGIsMangaGlassView(anc)) break;
+                    CGRect r = [anc convertRect:anc.bounds toView:window];
+                    if (r.size.width > size.width * 0.68 && r.size.height >= 44 && r.size.height <= 96 &&
+                        CGRectGetMaxY(r) <= maxBottom && CGRectGetMinY(r) > size.height * 0.55) {
+                        return anc;
+                    }
+                }
+            }
+        }
+        if (![view isKindOfClass:UIImageView.class] && scan.count < 800) {
+            [scan addObjectsFromArray:view.subviews];
+        }
+    }
+    return nil;
 }
 
-CGRect MGSpotifyMiniPlayerFrame(UIWindow *window) {
-    UIView *bar = MGFindSpotifyMiniPlayerView(window);
-    if (!bar) return CGRectNull;
-    return [bar convertRect:bar.bounds toView:window];
+CGRect MGSpotifyMiniPlayerFrame(UIWindow *window, CGFloat dockTop) {
+    if (!window) return CGRectNull;
+    UIView *bar = MGFindSpotifyMiniPlayerView(window, dockTop);
+    if (bar) {
+        CGRect rect = [bar convertRect:bar.bounds toView:window];
+        if (!CGRectIsEmpty(rect)) return rect;
+    }
+    // Safety net: if Spotify has an active Now Playing track, reserve its mini-player
+    // zone right above the dock so MangaGlass's local player can never cover it.
+    NSDictionary *info = MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo;
+    NSString *title = [info[MPMediaItemPropertyTitle] isKindOfClass:NSString.class] ? info[MPMediaItemPropertyTitle] : nil;
+    if (title.length && dockTop > 80) {
+        return CGRectMake(0, dockTop - 68, window.bounds.size.width, 64);
+    }
+    return CGRectNull;
 }
 
 static NSArray<UIWindow *> *MGAppWindows(void) {
@@ -845,50 +1084,44 @@ static NSArray<UIWindow *> *MGAppWindows(void) {
     return windows;
 }
 
-static UIControl *MGFindPauseControlInView(UIView *root) {
-    if (!root) return nil;
-    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
-    for (NSUInteger i = 0; i < queue.count && i < 160; i++) {
-        UIView *view = queue[i];
-        if (view.hidden || view.alpha < 0.05 || MGIsMangaGlassView(view)) continue;
-        if ([view isKindOfClass:UIControl.class]) {
-            UIControl *control = (UIControl *)view;
-            NSString *label = control.accessibilityLabel.lowercaseString;
-            if ([label isEqualToString:@"pause"] || ([label containsString:@"pause"] && ![label containsString:@"play"])) {
-                return control;
+static UIControl *MGFindVisiblePauseControlInWindows(void) {
+    for (UIWindow *window in MGAppWindows()) {
+        NSMutableArray<UIView *> *queue = [window.subviews mutableCopy];
+        for (NSUInteger i = 0; i < queue.count && i < 800; i++) {
+            UIView *view = queue[i];
+            if (view.hidden || view.alpha < 0.05 || MGIsMangaGlassView(view)) continue;
+            if ([view isKindOfClass:UIControl.class]) {
+                UIControl *control = (UIControl *)view;
+                if (MGIsPauseControl(control) &&
+                    (control.allControlEvents & (UIControlEventTouchUpInside | UIControlEventPrimaryActionTriggered))) {
+                    return control;
+                }
+            }
+            if (![view isKindOfClass:UIImageView.class] && queue.count < 800) {
+                [queue addObjectsFromArray:view.subviews];
             }
         }
-        if (queue.count < 160) [queue addObjectsFromArray:view.subviews];
     }
     return nil;
 }
 
-static BOOL MGMiniPlayerShowsPause(void) {
-    for (UIWindow *window in MGAppWindows()) {
-        UIView *bar = MGFindSpotifyMiniPlayerView(window);
-        if (bar && MGFindPauseControlInView(bar)) return YES;
+void MGPauseSpotifyPlayback(void) {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ MGPauseSpotifyPlayback(); });
+        return;
     }
-    return NO;
-}
-
-static void MGTapSpotifyPause(void) {
-    for (UIWindow *window in MGAppWindows()) {
-        UIView *bar = MGFindSpotifyMiniPlayerView(window);
-        UIControl *pause = MGFindPauseControlInView(bar);
-        if (!pause) continue;
+    // 1. Trigger Spotify's own MPRemoteCommandCenter pauseCommand handler directly.
+    MGInvokeCapturedSpotifyPause();
+    // 2. Also tap any visible Spotify Pause UIControl as a belt-and-suspenders fallback.
+    UIControl *pause = MGFindVisiblePauseControlInWindows();
+    if (pause) {
         UIControlEvents events = pause.allControlEvents;
-        if (events & UIControlEventTouchUpInside) {
-            [pause sendActionsForControlEvents:UIControlEventTouchUpInside];
-            return;
-        }
-        if (events & UIControlEventPrimaryActionTriggered) {
-            [pause sendActionsForControlEvents:UIControlEventPrimaryActionTriggered];
-            return;
-        }
+        if (events & UIControlEventTouchUpInside) [pause sendActionsForControlEvents:UIControlEventTouchUpInside];
+        else if (events & UIControlEventPrimaryActionTriggered) [pause sendActionsForControlEvents:UIControlEventPrimaryActionTriggered];
     }
 }
 
-#pragma mark - Main-Thread Controller
+#pragma mark - Main-Thread Controller (Sync, Arbitration & Offline Auto-Fallback)
 
 @interface MGStreamController : NSObject
 + (instancetype)shared;
@@ -900,10 +1133,15 @@ static void MGTapSpotifyPause(void) {
 
 @implementation MGStreamController {
     NSTimer *_timer;
+    nw_path_monitor_t _network;
+    BOOL _isOffline;
     BOOL _localPlaying;
     CFTimeInterval _localStartedAt;
     BOOL _lastSpotifyPlaying;
+    CFTimeInterval _lastSpotifyPlayingAt;
     NSString *_lastSpotifyKey;
+    NSString *_autoSwitchedKey;
+    NSArray<NSDictionary *> *_cachedSongs;
     NSString *_previewTrack;
     NSString *_previewTitle;
     NSString *_previewArtist;
@@ -922,8 +1160,35 @@ static void MGTapSpotifyPause(void) {
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(localPlaybackChanged:) name:MGSongPlaybackChanged object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(effectsChanged:) name:MGTrackEffectsChanged object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(effectsChanged:) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reloadLocalSongs:) name:MGCapturedSongSaved object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reloadLocalSongs:) name:@"MGSongLibraryEdited" object:nil];
+    [self reloadLocalSongs:nil];
+
+    _network = nw_path_monitor_create();
+    nw_path_monitor_set_queue(_network, dispatch_get_main_queue());
+    __weak typeof(self) weakSelf = self;
+    nw_path_monitor_set_update_handler(_network, ^(nw_path_t path) {
+        typeof(self) owner = weakSelf;
+        if (!owner) return;
+        BOOL nowOffline = nw_path_get_status(path) != nw_path_status_satisfied;
+        BOOL dropped = !owner->_isOffline && nowOffline;
+        owner->_isOffline = nowOffline;
+        if (!nowOffline) owner->_autoSwitchedKey = nil;
+        if (dropped) [owner maybeSwitchToOffline];
+    });
+    nw_path_monitor_start(_network);
+
     _timer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(tick) userInfo:nil repeats:YES];
     [self tick];
+}
+
+- (void)reloadLocalSongs:(NSNotification *)note {
+    (void)note;
+    __weak typeof(self) weakSelf = self;
+    [MGSongStore.shared list:^(NSArray<NSDictionary *> *songs, NSError *error) {
+        typeof(self) owner = weakSelf;
+        if (owner && !error && songs) owner->_cachedSongs = songs;
+    }];
 }
 
 - (void)localPlaybackChanged:(NSNotification *)note {
@@ -932,7 +1197,7 @@ static void MGTapSpotifyPause(void) {
     if (nowLocal && !_localPlaying) {
         _localPlaying = YES;
         _localStartedAt = CACurrentMediaTime();
-        MGTapSpotifyPause();
+        MGPauseSpotifyPlayback();
     } else if (!nowLocal && _localPlaying) {
         _localPlaying = NO;
     }
@@ -971,6 +1236,36 @@ static void MGTapSpotifyPause(void) {
     return NO;
 }
 
+- (void)maybeSwitchToOffline {
+    if (!_isOffline || _localPlaying || !_cachedSongs.count) return;
+    if (![[MGSettings shared] flag:@"offlineAutoFallback"]) return;
+
+    NSDictionary *info = MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo;
+    NSString *title = [info[MPMediaItemPropertyTitle] isKindOfClass:NSString.class] ? info[MPMediaItemPropertyTitle] : @"";
+    NSString *artist = [info[MPMediaItemPropertyArtist] isKindOfClass:NSString.class] ? info[MPMediaItemPropertyArtist] : @"";
+    NSString *external = [info[MPNowPlayingInfoPropertyExternalContentIdentifier] isKindOfClass:NSString.class] ? info[MPNowPlayingInfoPropertyExternalContentIdentifier] : nil;
+    NSString *trackKey = MGSpotifyTrackKey(external);
+    NSString *identity = trackKey ?: (title.length ? [NSString stringWithFormat:@"%@|%@", title, artist] : @"");
+    if (!identity.length || [identity isEqualToString:_autoSwitchedKey]) return;
+
+    double rate = [info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
+    BOOL recentPlay = (rate > 0.01) || (CACurrentMediaTime() - _lastSpotifyPlayingAt < 8.0);
+    if (!recentPlay) return;
+
+    NSDictionary *localSong = MGFindCapturedTrack(_cachedSongs, trackKey, title, artist);
+    if (!localSong) return;
+
+    NSUInteger index = [_cachedSongs indexOfObject:localSong];
+    if (index == NSNotFound) index = 0;
+    double elapsed = [info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
+    double duration = [info[MPMediaItemPropertyPlaybackDuration] doubleValue];
+    NSTimeInterval resumeAt = (isfinite(elapsed) && elapsed > 0.5 && (!isfinite(duration) || duration <= 0 || elapsed < duration - 2.0)) ? elapsed : 0;
+
+    _autoSwitchedKey = identity;
+    MGPauseSpotifyPlayback();
+    [MGSongPlayer.shared playSongs:_cachedSongs startingAt:index shuffled:NO seekTo:resumeAt error:NULL];
+}
+
 - (void)tick {
     NSDictionary *info = MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo;
     NSString *title = [info[MPMediaItemPropertyTitle] isKindOfClass:NSString.class] ? info[MPMediaItemPropertyTitle] : @"";
@@ -980,7 +1275,8 @@ static void MGTapSpotifyPause(void) {
     NSString *identity = trackKey ?: (title.length ? [NSString stringWithFormat:@"%@|%@", title, artist] : @"");
 
     double rate = [info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
-    BOOL spotifyPlaying = (rate > 0.01) || MGMiniPlayerShowsPause();
+    BOOL spotifyPlaying = (rate > 0.01) || (MGFindVisiblePauseControlInWindows() != nil);
+    if (spotifyPlaying) _lastSpotifyPlayingAt = CACurrentMediaTime();
 
     if (_localPlaying) {
         CFTimeInterval elapsed = CACurrentMediaTime() - _localStartedAt;
@@ -992,6 +1288,11 @@ static void MGTapSpotifyPause(void) {
                 _localPlaying = NO;
             }
         }
+    } else if (_isOffline) {
+        if (identity.length && _lastSpotifyKey.length && ![identity isEqualToString:_lastSpotifyKey]) {
+            _autoSwitchedKey = nil;
+        }
+        [self maybeSwitchToOffline];
     }
 
     _lastSpotifyPlaying = spotifyPlaying;
@@ -1037,7 +1338,8 @@ static void MGTapSpotifyPause(void) {
     int backend = atomic_load_explicit(&MGActiveBackend, memory_order_relaxed);
     const char *path = backend == 1 ? "AudioUnit" : backend == 2 ? "AudioQueue" : backend == 3 ? "AVAudioEngine" : NULL;
     if (path) return [NSString stringWithFormat:@"Live Spotify audio active (%s)", path];
-    return @"Live Spotify audio ready · play a song in Spotify";
+    size_t hooks = MGRebindMatchedCount();
+    return [NSString stringWithFormat:@"Live Spotify audio ready · play a song in Spotify (%zu hooks)", hooks];
 }
 
 @end
@@ -1047,12 +1349,16 @@ void MGStreamEffectsStart(void) {
     dispatch_once(&once, ^{
         MGRebinding bindings[] = {
             {"AudioUnitSetProperty", (void *)MGHookAudioUnitSetProperty, (void **)&MGOrigAudioUnitSetProperty},
+            {"AudioOutputUnitStart", (void *)MGHookAudioOutputUnitStart, (void **)&MGOrigAudioOutputUnitStart},
             {"AUGraphSetNodeInputCallback", (void *)MGHookAUGraphSetNodeInputCallback, (void **)&MGOrigAUGraphSetNodeInputCallback},
             {"AudioQueueNewOutput", (void *)MGHookAudioQueueNewOutput, (void **)&MGOrigAudioQueueNewOutput},
+            {"AudioQueueNewOutputWithDispatchQueue", (void *)MGHookAudioQueueNewOutputWithDispatchQueue, (void **)&MGOrigAudioQueueNewOutputWithDispatchQueue},
+            {"AudioQueueStart", (void *)MGHookAudioQueueStart, (void **)&MGOrigAudioQueueStart},
             {"AudioQueueDispose", (void *)MGHookAudioQueueDispose, (void **)&MGOrigAudioQueueDispose},
         };
         MGRebindSymbols(bindings, sizeof(bindings) / sizeof(bindings[0]));
         MGInstallEngineSwizzle();
+        MGInstallRemoteCommandSwizzle();
         dispatch_async(dispatch_get_main_queue(), ^{
             [MGStreamController.shared start];
         });

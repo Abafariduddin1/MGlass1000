@@ -3,25 +3,34 @@
 #import "MGTrackRecording.h"
 #import "MGSongStore.h"
 #import "MGSongPlayer.h"
+#import "MGStreamEffects.h"
 #import <AVFoundation/AVFoundation.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import <Network/Network.h>
 #import <ReplayKit/ReplayKit.h>
 #import <UIKit/UIKit.h>
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
 
 NSString *const MGCapturedSongSaved = @"MGCapturedSongSaved";
 
+static NSString *const MGSilentCaptureKey = @"com.custom.mangaglass.silentCapture";
+static NSString *const MGWifiOnlyCaptureKey = @"com.custom.mangaglass.wifiOnlyCapture";
+static NSString *const MGPreferReplayKitKey = @"com.custom.mangaglass.preferReplayKit";
+
 typedef NS_ENUM(NSInteger, MGSessionState) { MGIdle, MGStarting, MGRunning, MGStopping };
+
+static void MGTapCaptureCallback(void *ctx, float *const *channels, int channelCount, double sampleRate, size_t frames);
 
 @implementation MGOfflineCapture {
     nw_path_monitor_t _network;
-    BOOL _wifi, _indexReady;
+    BOOL _wifi, _online, _indexReady, _usingTap;
     MGSessionState _state;
     NSTimer *_timer;
     NSUInteger _generation;
     dispatch_queue_t _samples;
-    // Only the sample queue accesses these three fields.
+    // Only the sample queue accesses these fields.
     MGTrackRecording *_track;
     NSUInteger _buffers, _acceptGeneration;
     NSString *_key, *_message;
@@ -37,13 +46,23 @@ typedef NS_ENUM(NSInteger, MGSessionState) { MGIdle, MGStarting, MGRunning, MGSt
 }
 - (instancetype)init {
     if ((self = [super init])) {
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        [defaults registerDefaults:@{
+            MGSilentCaptureKey: @YES,
+            MGWifiOnlyCaptureKey: @NO,
+            MGPreferReplayKitKey: @NO,
+        }];
+        _silentMode = [defaults boolForKey:MGSilentCaptureKey];
+        _wifiOnly = [defaults boolForKey:MGWifiOnlyCaptureKey];
+        _preferReplayKit = [defaults boolForKey:MGPreferReplayKitKey];
         _samples = dispatch_queue_create("com.custom.mangaglass.capture", DISPATCH_QUEUE_SERIAL);
         _temporary = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES] URLByAppendingPathComponent:@"MangaGlassCapture" isDirectory:YES];
         [NSFileManager.defaultManager removeItemAtURL:_temporary error:NULL];
         _network = nw_path_monitor_create();
         nw_path_monitor_set_queue(_network, dispatch_get_main_queue());
         nw_path_monitor_set_update_handler(_network, ^(nw_path_t path) {
-            self->_wifi = nw_path_get_status(path) == nw_path_status_satisfied &&
+            self->_online = nw_path_get_status(path) == nw_path_status_satisfied;
+            self->_wifi = self->_online &&
                 nw_path_uses_interface_type(path, nw_interface_type_wifi) &&
                 !nw_path_uses_interface_type(path, nw_interface_type_cellular);
             [self reconcile];
@@ -52,6 +71,28 @@ typedef NS_ENUM(NSInteger, MGSessionState) { MGIdle, MGStarting, MGRunning, MGSt
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(foreground:) name:UIApplicationDidBecomeActiveNotification object:nil];
     }
     return self;
+}
+- (BOOL)usingTapCapture { return _usingTap; }
+- (void)setSilentMode:(BOOL)silentMode {
+    _silentMode = silentMode;
+    [NSUserDefaults.standardUserDefaults setBool:silentMode forKey:MGSilentCaptureKey];
+    if (_state == MGRunning && _usingTap) {
+        MGStreamSetCaptureSink(MGTapCaptureCallback, (__bridge void *)self, _silentMode);
+    }
+}
+- (void)setWifiOnly:(BOOL)wifiOnly {
+    _wifiOnly = wifiOnly;
+    [NSUserDefaults.standardUserDefaults setBool:wifiOnly forKey:MGWifiOnlyCaptureKey];
+    [self reconcile];
+}
+- (void)setPreferReplayKit:(BOOL)preferReplayKit {
+    if (_preferReplayKit == preferReplayKit) return;
+    _preferReplayKit = preferReplayKit;
+    [NSUserDefaults.standardUserDefaults setBool:preferReplayKit forKey:MGPreferReplayKitKey];
+    if (_enabled) {
+        [self stop];
+        [self start];
+    }
 }
 - (void)foreground:(NSNotification *)note { (void)note; [self reconcile]; }
 - (NSString *)status { return _message ?: @"Recording is off."; }
@@ -75,6 +116,26 @@ typedef NS_ENUM(NSInteger, MGSessionState) { MGIdle, MGStarting, MGRunning, MGSt
     _enabled = NO;
     [self reconcile];
 }
+static void MGTapCaptureCallback(void *ctx, float *const *channels, int channelCount, double sampleRate, size_t frames) {
+    MGOfflineCapture *capture = (__bridge MGOfflineCapture *)ctx;
+    if (!capture || !channels || channelCount < 1 || channelCount > 2 || frames == 0 || frames > 32768) return;
+    size_t count = (size_t)channelCount * frames;
+    float *buffer = malloc(count * sizeof(float));
+    if (!buffer) return;
+    for (int c = 0; c < channelCount; c++) {
+        float *dst = buffer + (size_t)c * frames;
+        if (channels[c]) memcpy(dst, channels[c], frames * sizeof(float));
+        else memset(dst, 0, frames * sizeof(float));
+    }
+    dispatch_async(capture->_samples, ^{
+        if (capture->_acceptGeneration != 0) {
+            capture->_buffers++;
+            float *ptrs[2] = {buffer, channelCount > 1 ? (buffer + frames) : NULL};
+            [capture->_track appendPlanarFloat:ptrs channelCount:channelCount sampleRate:sampleRate frames:frames];
+        }
+        free(buffer);
+    });
+}
 - (void)finishTrack:(BOOL)allowSave reason:(NSString *)reason {
     __block MGTrackRecording *track;
     dispatch_sync(_samples, ^{
@@ -91,37 +152,58 @@ typedef NS_ENUM(NSInteger, MGSessionState) { MGIdle, MGStarting, MGRunning, MGSt
                 [self->_saved removeObject:key]; self->_lastResult = error.localizedDescription ?: @"Could not save song.";
             } else {
                 [self->_saved addObject:key];
-                self->_lastResult = [NSString stringWithFormat:@"Saved %@.", song[@"title"]];
+                self->_lastResult = [NSString stringWithFormat:@"Saved %@ (%.1f s).", song[@"title"], track.seconds];
                 [NSNotificationCenter.defaultCenter postNotificationName:MGCapturedSongSaved object:song];
             }
         }];
     } else {
         NSString *cause = track.failure ?: reason;
         if (!cause) cause = track.seconds == 0 ? @"No app audio arrived." :
-            track.audible < 0.25 ? @"The delivered audio was silent." : @"Track length did not match.";
+            track.audible < 0.25 ? @"The delivered audio was silent." : @"More than 1.0 s was missing.";
         _lastResult = [NSString stringWithFormat:@"%@ · %.1f / %.1f s · %@", track.details[@"title"], track.seconds, track.duration, cause];
         [NSFileManager.defaultManager removeItemAtURL:track.url error:NULL];
     }
 }
+- (BOOL)networkAllowed {
+    return _wifiOnly ? _wifi : _online;
+}
 - (void)reconcile {
-    if (!_enabled || !_wifi) {
-        _message = _enabled ? @"Waiting for Wi-Fi." : @"Recording is off.";
-        [self finishTrack:!_enabled && _wifi reason:_wifi ? @"Session stopped." : @"Wi-Fi disconnected."];
+    BOOL allowed = [self networkAllowed];
+    if (!_enabled || !allowed) {
+        _message = _enabled ? (_wifiOnly ? @"Waiting for Wi-Fi." : @"Waiting for internet.") : @"Recording is off.";
+        [self finishTrack:!_enabled && allowed reason:allowed ? @"Session stopped." : @"Network disconnected."];
         if (_state == MGRunning) [self stopSession];
         return;
     }
     if (!_indexReady || _state != MGIdle) return;
+    NSError *error = nil;
+    if (![NSFileManager.defaultManager createDirectoryAtURL:_temporary withIntermediateDirectories:YES attributes:nil error:&error]) {
+        _lastResult = error.localizedDescription; [self stop]; return;
+    }
+
+    // Hands-free direct audio tap capture (no ReplayKit popup, supports silent speaker mute).
+    if (!_preferReplayKit) {
+        NSUInteger token = ++_generation;
+        _usingTap = YES;
+        _state = MGRunning;
+        dispatch_sync(_samples, ^{ self->_buffers = 0; self->_acceptGeneration = token; });
+        MGStreamSetCaptureSink(MGTapCaptureCallback, (__bridge void *)self, _silentMode);
+        _key = nil; _elapsed = NAN;
+        [self pollInitial:YES];
+        _timer = [NSTimer timerWithTimeInterval:0.20 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
+        [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
+        return;
+    }
+
+    // Fallback: iOS ReplayKit app-audio capture.
     if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
-        _message = @"Open the app to start capture."; return;
+        _message = @"Open the app to start ReplayKit capture."; return;
     }
     RPScreenRecorder *recorder = RPScreenRecorder.sharedRecorder;
     if (!recorder.available || recorder.recording) {
         _lastResult = @"iOS capture is unavailable or another recording is active."; [self stop]; return;
     }
-    NSError *error = nil;
-    if (![NSFileManager.defaultManager createDirectoryAtURL:_temporary withIntermediateDirectories:YES attributes:nil error:&error]) {
-        _lastResult = error.localizedDescription; [self stop]; return;
-    }
+    _usingTap = NO;
     _state = MGStarting; _message = @"Waiting for iOS recording approval…";
     NSUInteger token = ++_generation;
     recorder.microphoneEnabled = NO;
@@ -141,7 +223,7 @@ typedef NS_ENUM(NSInteger, MGSessionState) { MGIdle, MGStarting, MGRunning, MGSt
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_state = failure ? MGIdle : MGRunning;
             if (failure) { self->_lastResult = failure.localizedDescription; [self stop]; return; }
-            if (!self->_enabled || !self->_wifi || token != self->_generation) { [self stopSession]; return; }
+            if (!self->_enabled || ![self networkAllowed] || token != self->_generation) { [self stopSession]; return; }
             dispatch_sync(self->_samples, ^{ self->_buffers = 0; self->_acceptGeneration = token; });
             self->_key = nil; self->_elapsed = NAN;
             [self pollInitial:YES];
@@ -153,6 +235,13 @@ typedef NS_ENUM(NSInteger, MGSessionState) { MGIdle, MGStarting, MGRunning, MGSt
 - (void)stopSession {
     [_timer invalidate]; _timer = nil; _state = MGStopping;
     dispatch_sync(_samples, ^{ self->_acceptGeneration = 0; });
+    if (_usingTap) {
+        MGStreamSetCaptureSink(NULL, NULL, NO);
+        _usingTap = NO;
+        _state = MGIdle;
+        [self reconcile];
+        return;
+    }
     [RPScreenRecorder.sharedRecorder stopCaptureWithHandler:^(NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_state = MGIdle;
@@ -163,7 +252,7 @@ typedef NS_ENUM(NSInteger, MGSessionState) { MGIdle, MGStarting, MGRunning, MGSt
 }
 - (void)tick:(NSTimer *)timer {
     (void)timer;
-    if (!RPScreenRecorder.sharedRecorder.recording) {
+    if (!_usingTap && !RPScreenRecorder.sharedRecorder.recording) {
         _lastResult = @"iOS ended the recording session."; [self finishTrack:NO reason:_lastResult]; [self stop]; return;
     }
     [self pollInitial:NO];
@@ -182,7 +271,7 @@ typedef NS_ENUM(NSInteger, MGSessionState) { MGIdle, MGStarting, MGRunning, MGSt
         key = [[NSJSONSerialization dataWithJSONObject:identity options:0 error:NULL] base64EncodedStringWithOptions:0];
     }
     double now = NSProcessInfo.processInfo.systemUptime;
-    BOOL gap = !initial && now - _lastPoll > 1.0;
+    BOOL gap = !initial && now - _lastPoll > 1.5;
     _lastPoll = now;
     if (gap) [self finishTrack:NO reason:@"Track monitoring was interrupted."];
     BOOL changed = ![_key isEqual:key];
@@ -203,7 +292,9 @@ typedef NS_ENUM(NSInteger, MGSessionState) { MGIdle, MGStarting, MGRunning, MGSt
     if (failure) [self finishTrack:NO reason:failure];
     else if (duration > 0 && seconds >= duration) [self finishTrack:YES reason:nil];
     if (!key.length || !title.length || !isfinite(elapsed) || !MGCaptureCanStart(0, duration)) {
-        _message = [NSString stringWithFormat:@"Waiting for track details · %lu app audio buffers", (unsigned long)buffers]; return;
+        _message = [NSString stringWithFormat:@"%@ · waiting for a track (%lu buffers)",
+            _usingTap ? (_silentMode ? @"Hands-free silent" : @"Hands-free tap") : @"ReplayKit", (unsigned long)buffers];
+        return;
     }
     if ([_saved containsObject:key]) { _message = @"Already saved on this iPhone."; return; }
     if (!ordinary) { _message = @"Waiting for normal playback."; return; }
@@ -221,7 +312,12 @@ typedef NS_ENUM(NSInteger, MGSessionState) { MGIdle, MGStarting, MGRunning, MGSt
     }
     __block BOOL tracking;
     dispatch_sync(_samples, ^{ tracking = self->_track != nil; });
-    _message = tracking ? [NSString stringWithFormat:@"%@ · %.1f / %.1f s received · %@", title, seconds, duration, audible > 0 ? @"signal detected" : @"waiting for sound"] :
-        [NSString stringWithFormat:@"Waiting for the next track start · %lu app audio buffers", (unsigned long)buffers];
+    if (tracking) {
+        _message = [NSString stringWithFormat:@"%@ · %.1f / %.1f s · %@", title, seconds, duration, audible > 0 ? @"signal detected" : @"waiting for sound"];
+    } else if (_usingTap && buffers == 0) {
+        _message = @"Hands-free tap waiting for audio · play a new song from start (or switch to ReplayKit below)";
+    } else {
+        _message = [NSString stringWithFormat:@"Waiting for next track start · %lu audio buffers", (unsigned long)buffers];
+    }
 }
 @end

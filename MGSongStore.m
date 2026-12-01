@@ -101,6 +101,7 @@ NSDictionary *MGFindCapturedTrack(NSArray<NSDictionary *> *songs, NSString *trac
     if (![file isKindOfClass:NSString.class] || ![file.lastPathComponent isEqualToString:file] || ![file hasPrefix:@"audio."]) return nil;
     return [[self folder:song] URLByAppendingPathComponent:file];
 }
+- (NSURL *)orderURL { return [_directory URLByAppendingPathComponent:@"order.plist"]; }
 - (NSArray *)readList:(NSError **)error {
     NSFileManager *manager = NSFileManager.defaultManager;
     if (![manager createDirectoryAtURL:_directory withIntermediateDirectories:YES attributes:nil error:error]) return nil;
@@ -111,7 +112,18 @@ NSDictionary *MGFindCapturedTrack(NSArray<NSDictionary *> *songs, NSString *trac
         NSDictionary *song = [NSDictionary dictionaryWithContentsOfURL:MGMetadataURL(folder) error:NULL];
         if ([song[@"id"] isEqual:folder.lastPathComponent] && [self audioURL:song] && [song[@"title"] isKindOfClass:NSString.class]) [songs addObject:song];
     }
+    NSArray<NSString *> *order = [NSArray arrayWithContentsOfURL:[self orderURL] error:NULL];
+    NSMutableDictionary<NSString *, NSNumber *> *positions = [NSMutableDictionary dictionary];
+    if ([order isKindOfClass:NSArray.class]) {
+        for (NSUInteger i = 0; i < order.count; i++) {
+            if ([order[i] isKindOfClass:NSString.class]) positions[order[i]] = @(i);
+        }
+    }
     [songs sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        NSNumber *posA = positions[a[@"id"]], *posB = positions[b[@"id"]];
+        if (posA && posB) return [posA compare:posB];
+        if (posA) return NSOrderedAscending;
+        if (posB) return NSOrderedDescending;
         return [a[@"title"] localizedStandardCompare:b[@"title"]];
     }];
     return songs;
@@ -209,7 +221,20 @@ NSDictionary *MGFindCapturedTrack(NSArray<NSDictionary *> *songs, NSString *trac
         NSURL *folder = [self folder:song];
         if (!folder) error = MGSongError(@"Song identity is missing.");
         else [NSFileManager.defaultManager removeItemAtURL:folder error:&error];
-        dispatch_async(dispatch_get_main_queue(), ^{ if (!error) [NSNotificationCenter.defaultCenter postNotificationName:@"MGSongLibraryEdited" object:nil]; completion(error); });
+        dispatch_async(dispatch_get_main_queue(), ^{ if (!error) [NSNotificationCenter.defaultCenter postNotificationName:@"MGSongLibraryEdited" object:nil]; if (completion) completion(error); });
+    });
+}
+- (void)saveOrder:(NSArray<NSString *> *)songIDs completion:(void (^)(NSError *))completion {
+    NSArray<NSString *> *snapshot = [songIDs copy] ?: @[];
+    dispatch_async(_queue, ^{
+        NSError *error = nil;
+        if ([NSFileManager.defaultManager createDirectoryAtURL:self->_directory withIntermediateDirectories:YES attributes:nil error:&error]) {
+            [snapshot writeToURL:[self orderURL] error:&error];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!error) [NSNotificationCenter.defaultCenter postNotificationName:@"MGSongLibraryEdited" object:nil];
+            if (completion) completion(error);
+        });
     });
 }
 @end

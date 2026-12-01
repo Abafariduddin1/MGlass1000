@@ -2,8 +2,11 @@
 
 @class AVAudioEngine;
 
+typedef void (*MGStreamCaptureSink)(void *ctx, float *const *channels, int channelCount, double sampleRate, size_t frames);
+
 // Installs live audio hooks (AudioUnit, AUGraph, AudioQueue, AVAudioEngine),
-// now-playing track effect synchronization, and local/Spotify playback arbitration.
+// MPRemoteCommand pause interception, now-playing track effect sync,
+// offline auto-fallback, and local/Spotify playback arbitration.
 void MGStreamEffectsStart(void);
 
 // Excludes MangaGlass's own AVAudioEngine from stream interception.
@@ -17,5 +20,12 @@ void MGStreamEndPreview(void);
 // Diagnostic status string for the effects editor.
 NSString *MGStreamEffectsStatus(void);
 
+// Direct silent capture sink hooks (clean pre-DSP PCM from active audio tap).
+BOOL MGStreamTapAvailable(void);
+void MGStreamSetCaptureSink(MGStreamCaptureSink sink, void *ctx, BOOL muteSpeakers);
+
+// Pauses Spotify via captured MPRemoteCommand pause handler + UI Pause fallback.
+void MGPauseSpotifyPlayback(void);
+
 // Frame of Spotify's native mini-player bar in `window` coordinates, or CGRectNull.
-CGRect MGSpotifyMiniPlayerFrame(UIWindow *window);
+CGRect MGSpotifyMiniPlayerFrame(UIWindow *window, CGFloat dockTop);

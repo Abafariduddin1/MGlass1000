@@ -39,9 +39,15 @@ int main(int argc, const char *argv[]) {
         });
         MGSongStore *reopened = [[MGSongStore alloc] initWithDirectory:sandbox];
         await(^(void (^finish)(void)) {
+            [reopened saveOrder:@[drive[@"id"], edited[@"id"]] completion:^(NSError *error) {
+                check(!error, @"save custom song order");
+                finish();
+            }];
+        });
+        await(^(void (^finish)(void)) {
             [reopened list:^(NSArray *songs, NSError *error) {
-                check(!error && songs.count == 2 && [songs containsObject:edited] && [songs containsObject:drive],
-                    @"renamed song and exact settings survive reopening and second song stays original");
+                check(!error && songs.count == 2 && [songs[0] isEqual:drive] && [songs[1] isEqual:edited],
+                    @"renamed song, exact settings, and custom order survive reopening");
                 finish();
             }];
         });

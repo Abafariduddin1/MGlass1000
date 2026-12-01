@@ -8,5 +8,6 @@ typedef struct {
 } MGRebinding;
 
 // Rebinds lazy and non-lazy symbol pointers across loaded and future non-system
-// Mach-O images (fishhook-style, safe on jailed iOS without code patching).
+// Mach-O images (fishhook-style + chained-fixups GOT pointer fallback).
 int MGRebindSymbols(const MGRebinding *rebindings, size_t count);
+size_t MGRebindMatchedCount(void);

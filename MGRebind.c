@@ -7,6 +7,7 @@
 #include <mach/mach.h>
 #include <mach/vm_map.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -38,6 +39,11 @@ static pthread_mutex_t MGLock = PTHREAD_MUTEX_INITIALIZER;
 static MGRebindingNode *MGHead = NULL;
 static bool MGRegistered = false;
 static const void *MGSelfHeader = NULL;
+static _Atomic size_t MGMatchedBindings = 0;
+
+size_t MGRebindMatchedCount(void) {
+    return atomic_load_explicit(&MGMatchedBindings, memory_order_relaxed);
+}
 
 static bool MGShouldSkipImage(const struct mach_header *header) {
     if (!header || header == MGSelfHeader) return true;
@@ -61,40 +67,81 @@ static bool MGMakeWritable(void *addr, size_t len) {
     return kr == KERN_SUCCESS;
 }
 
-static void MGRebindSection(const MGRebindingNode *nodes,
-                            const mg_section *section,
-                            intptr_t slide,
-                            const mg_nlist *symtab,
-                            const char *strtab,
-                            const uint32_t *indirectSymtab) {
+static void MGRebindSectionDirect(const MGRebindingNode *nodes,
+                                  const mg_section *section,
+                                  intptr_t slide) {
     uint32_t count = (uint32_t)(section->size / sizeof(void *));
     if (!count) return;
-    const uint32_t *indirectIndices = indirectSymtab + section->reserved1;
     void **bindings = (void **)((uintptr_t)slide + section->addr);
     bool madeWritable = false;
 
     for (uint32_t i = 0; i < count; i++) {
-        uint32_t symtabIndex = indirectIndices[i];
-        if (symtabIndex == INDIRECT_SYMBOL_ABS || symtabIndex == INDIRECT_SYMBOL_LOCAL ||
-            symtabIndex == (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) {
-            continue;
-        }
-        uint32_t strOffset = symtab[symtabIndex].n_un.n_strx;
-        const char *symName = strtab + strOffset;
-        if (!symName || symName[0] != '_' || symName[1] == '\0') continue;
-        const char *unprefixed = symName + 1;
-
+        void *current = bindings[i];
+        if (!current) continue;
         for (const MGRebindingNode *node = nodes; node; node = node->next) {
             for (size_t j = 0; j < node->count; j++) {
                 const MGRebinding *r = &node->items[j];
-                if (strcmp(unprefixed, r->name) != 0) continue;
-                if (bindings[i] == r->replacement) goto next_entry;
-                if (r->replaced && *r->replaced == NULL) *r->replaced = bindings[i];
+                if (!r->replaced || !*r->replaced) continue;
+                if (current != *r->replaced || current == r->replacement) continue;
                 if (!madeWritable) {
                     madeWritable = MGMakeWritable(bindings, (size_t)section->size);
                     if (!madeWritable) return;
                 }
                 bindings[i] = r->replacement;
+                atomic_fetch_add_explicit(&MGMatchedBindings, 1, memory_order_relaxed);
+                goto next_slot;
+            }
+        }
+    next_slot:
+        ;
+    }
+}
+
+static void MGRebindSection(const MGRebindingNode *nodes,
+                            const mg_section *section,
+                            intptr_t slide,
+                            const mg_nlist *symtab,
+                            const char *strtab,
+                            const uint32_t *indirectSymtab,
+                            uint32_t indirectCount) {
+    uint32_t count = (uint32_t)(section->size / sizeof(void *));
+    if (!count) return;
+    if (!symtab || !strtab || !indirectSymtab || section->reserved1 >= indirectCount) {
+        MGRebindSectionDirect(nodes, section, slide);
+        return;
+    }
+    const uint32_t *indirectIndices = indirectSymtab + section->reserved1;
+    uint32_t maxIndirect = indirectCount - section->reserved1;
+    void **bindings = (void **)((uintptr_t)slide + section->addr);
+    bool madeWritable = false;
+
+    for (uint32_t i = 0; i < count; i++) {
+        void *current = bindings[i];
+        const char *unprefixed = NULL;
+        if (i < maxIndirect) {
+            uint32_t symtabIndex = indirectIndices[i];
+            if (symtabIndex != INDIRECT_SYMBOL_ABS && symtabIndex != INDIRECT_SYMBOL_LOCAL &&
+                symtabIndex != (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) {
+                uint32_t strOffset = symtab[symtabIndex].n_un.n_strx;
+                const char *symName = strtab + strOffset;
+                if (symName && symName[0] == '_' && symName[1] != '\0') unprefixed = symName + 1;
+            }
+        }
+
+        for (const MGRebindingNode *node = nodes; node; node = node->next) {
+            for (size_t j = 0; j < node->count; j++) {
+                const MGRebinding *r = &node->items[j];
+                bool byName = unprefixed && strcmp(unprefixed, r->name) == 0;
+                bool byPtr = !byName && current && r->replaced && *r->replaced && current == *r->replaced;
+                if (!byName && !byPtr) continue;
+                if (current == r->replacement) goto next_entry;
+                if (r->replaced && *r->replaced == NULL) *r->replaced = current;
+                if (!madeWritable) {
+                    madeWritable = MGMakeWritable(bindings, (size_t)section->size);
+                    if (!madeWritable) return;
+                }
+                bindings[i] = r->replacement;
+                atomic_fetch_add_explicit(&MGMatchedBindings, 1, memory_order_relaxed);
                 goto next_entry;
             }
         }
@@ -125,12 +172,17 @@ static void MGRebindImage(const MGRebindingNode *nodes, const struct mach_header
         cursor += cmd->cmdsize;
     }
 
-    if (!linkedit || !symtabCmd || !dysymtabCmd || !dysymtabCmd->nindirectsyms) return;
-
-    uintptr_t linkeditBase = (uintptr_t)slide + linkedit->vmaddr - linkedit->fileoff;
-    const mg_nlist *symtab = (const mg_nlist *)(linkeditBase + symtabCmd->symoff);
-    const char *strtab = (const char *)(linkeditBase + symtabCmd->stroff);
-    const uint32_t *indirectSymtab = (const uint32_t *)(linkeditBase + dysymtabCmd->indirectsymoff);
+    const mg_nlist *symtab = NULL;
+    const char *strtab = NULL;
+    const uint32_t *indirectSymtab = NULL;
+    uint32_t indirectCount = 0;
+    if (linkedit && symtabCmd && dysymtabCmd && dysymtabCmd->nindirectsyms > 0) {
+        uintptr_t linkeditBase = (uintptr_t)slide + linkedit->vmaddr - linkedit->fileoff;
+        symtab = (const mg_nlist *)(linkeditBase + symtabCmd->symoff);
+        strtab = (const char *)(linkeditBase + symtabCmd->stroff);
+        indirectSymtab = (const uint32_t *)(linkeditBase + dysymtabCmd->indirectsymoff);
+        indirectCount = dysymtabCmd->nindirectsyms;
+    }
 
     cursor = (uintptr_t)header + sizeof(mg_mach_header);
     for (uint32_t i = 0; i < mh->ncmds; i++) {
@@ -139,13 +191,18 @@ static void MGRebindImage(const MGRebindingNode *nodes, const struct mach_header
             const mg_segment_command *seg = (const mg_segment_command *)cmd;
             bool isData = strcmp(seg->segname, SEG_DATA) == 0 ||
                           strcmp(seg->segname, "__DATA_CONST") == 0 ||
-                          strcmp(seg->segname, "__AUTH_CONST") == 0;
+                          strcmp(seg->segname, "__AUTH_CONST") == 0 ||
+                          strcmp(seg->segname, "__AUTH") == 0;
             if (isData) {
                 const mg_section *sections = (const mg_section *)(cursor + sizeof(mg_segment_command));
                 for (uint32_t s = 0; s < seg->nsects; s++) {
                     uint32_t type = sections[s].flags & SECTION_TYPE;
-                    if (type == S_LAZY_SYMBOL_POINTERS || type == S_NON_LAZY_SYMBOL_POINTERS) {
-                        MGRebindSection(nodes, &sections[s], slide, symtab, strtab, indirectSymtab);
+                    bool isGot = type == S_LAZY_SYMBOL_POINTERS ||
+                                 type == S_NON_LAZY_SYMBOL_POINTERS ||
+                                 strncmp(sections[s].sectname, "__got", 5) == 0 ||
+                                 strncmp(sections[s].sectname, "__auth_got", 10) == 0;
+                    if (isGot) {
+                        MGRebindSection(nodes, &sections[s], slide, symtab, strtab, indirectSymtab, indirectCount);
                     }
                 }
             }
@@ -171,7 +228,7 @@ int MGRebindSymbols(const MGRebinding *rebindings, size_t count) {
     node->count = count;
 
     // Resolve originals up front via dlsym so hooks always have a valid fallback
-    // even if an image had a lazy stub.
+    // and direct GOT pointer-matching works on chained-fixups binaries.
     for (size_t i = 0; i < count; i++) {
         if (node->items[i].replaced && *node->items[i].replaced == NULL) {
             void *sym = dlsym(RTLD_DEFAULT, node->items[i].name);

@@ -168,19 +168,29 @@ static void MGMusicError(UIViewController *screen, NSString *message) {
 }
 @end
 
+static NSString *MGFormatTime(NSTimeInterval seconds) {
+    if (!isfinite(seconds) || seconds < 0) seconds = 0;
+    NSInteger total = (NSInteger)llround(floor(seconds));
+    NSInteger mins = total / 60, secs = total % 60;
+    return [NSString stringWithFormat:@"%ld:%02ld", (long)mins, (long)secs];
+}
+
 @interface MGSongEditor : UIViewController
 @property(nonatomic, copy) NSDictionary *song;
 @property(nonatomic, copy) NSString *spotifyTrack;
+@property(nonatomic) BOOL followCurrentSong;
 @end
 @implementation MGSongEditor {
     UIStackView *_stack;
     UILabel *_titleLabel, *_credits, *_rateValue, *_bassValue, *_eqBadge, *_streamStatus;
-    UISlider *_rate, *_bass;
+    UILabel *_elapsedLabel, *_remainingLabel;
+    UISlider *_scrubber, *_rate, *_bass;
+    UIButton *_play, *_repeatBtn, *_prevBtn, *_nextBtn, *_stopBtn;
+    BOOL _scrubbing;
     MGEQGraphView *_graph;
     NSArray<UIButton *> *_quickButtons;
     NSArray<UIButton *> *_eqButtons;
     UIScrollView *_eqScroll;
-    UIButton *_play;
     NSTimer *_statusTimer;
     NSUInteger _revision;
     NSDictionary *_saved;
@@ -484,31 +494,81 @@ static void MGMusicError(UIViewController *screen, NSString *message) {
                                         resetAction:@selector(resetBass)];
     [_stack addArrangedSubview:bassCard];
 
-    // 6. Local Play Button (for local copies)
-    _play = [UIButton buttonWithType:UIButtonTypeCustom];
-    if (@available(iOS 15.0, *)) {
-        UIButtonConfiguration *playCfg = [UIButtonConfiguration filledButtonConfiguration];
-        playCfg.baseBackgroundColor = MGAccentColor();
-        playCfg.baseForegroundColor = UIColor.whiteColor;
-        playCfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-        playCfg.imagePadding = 8;
-        playCfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *inAttrs) {
-            NSMutableDictionary *out = [inAttrs mutableCopy];
-            out[NSFontAttributeName] = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
-            return out;
+    // 6. Local Playback Scrubber & Transport Card (for local copies)
+    if (isLocal) {
+        UIView *playerCard = [self makeCard];
+
+        _scrubber = [UISlider new];
+        _scrubber.minimumValue = 0;
+        _scrubber.maximumValue = 1;
+        _scrubber.minimumTrackTintColor = MGAccentColor();
+        _scrubber.accessibilityLabel = @"Playback position";
+        [_scrubber addTarget:self action:@selector(scrubberBegin:) forControlEvents:UIControlEventTouchDown];
+        [_scrubber addTarget:self action:@selector(scrubberChanged:) forControlEvents:UIControlEventValueChanged];
+        [_scrubber addTarget:self action:@selector(scrubberEnd:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+
+        _elapsedLabel = [UILabel new];
+        _elapsedLabel.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightMedium];
+        _elapsedLabel.textColor = UIColor.secondaryLabelColor;
+        _elapsedLabel.text = @"0:00";
+
+        _remainingLabel = [UILabel new];
+        _remainingLabel.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightMedium];
+        _remainingLabel.textColor = UIColor.secondaryLabelColor;
+        _remainingLabel.textAlignment = NSTextAlignmentRight;
+        _remainingLabel.text = @"-0:00";
+
+        UIStackView *timeRow = [[UIStackView alloc] initWithArrangedSubviews:@[_elapsedLabel, _remainingLabel]];
+        timeRow.axis = UILayoutConstraintAxisHorizontal;
+        timeRow.distribution = UIStackViewDistributionFillEqually;
+
+        UIButton *(^makeTransport)(NSString *, CGFloat, NSString *, SEL) = ^UIButton *(NSString *sym, CGFloat pt, NSString *label, SEL action) {
+            UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+            UIImageSymbolConfiguration *c = [UIImageSymbolConfiguration configurationWithPointSize:pt weight:UIImageSymbolWeightSemibold];
+            [b setImage:[UIImage systemImageNamed:sym withConfiguration:c] forState:UIControlStateNormal];
+            b.tintColor = UIColor.labelColor;
+            b.accessibilityLabel = label;
+            [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+            [b.widthAnchor constraintEqualToConstant:44].active = YES;
+            [b.heightAnchor constraintEqualToConstant:44].active = YES;
+            return b;
         };
-        _play.configuration = playCfg;
-    } else {
+
+        _repeatBtn = makeTransport(@"repeat", 16, @"Repeat", @selector(toggleRepeat));
+        _prevBtn = makeTransport(@"backward.fill", 20, @"Previous", @selector(previousSong));
+        _nextBtn = makeTransport(@"forward.fill", 20, @"Next", @selector(nextSong));
+        _stopBtn = makeTransport(@"stop.fill", 16, @"Stop playback", @selector(stopSong));
+        _stopBtn.tintColor = UIColor.systemRedColor;
+
+        _play = [UIButton buttonWithType:UIButtonTypeCustom];
         _play.backgroundColor = MGAccentColor();
-        [_play setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
         _play.tintColor = UIColor.whiteColor;
-        _play.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
-        _play.layer.cornerRadius = 25;
+        _play.layer.cornerRadius = 26;
         _play.layer.cornerCurve = kCACornerCurveContinuous;
+        [_play.widthAnchor constraintEqualToConstant:52].active = YES;
+        [_play.heightAnchor constraintEqualToConstant:52].active = YES;
+        [_play addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
+
+        UIStackView *controls = [[UIStackView alloc] initWithArrangedSubviews:@[_repeatBtn, _prevBtn, _play, _nextBtn, _stopBtn]];
+        controls.axis = UILayoutConstraintAxisHorizontal;
+        controls.alignment = UIStackViewAlignmentCenter;
+        controls.distribution = UIStackViewDistributionEqualCentering;
+
+        UIStackView *pInner = [[UIStackView alloc] initWithArrangedSubviews:@[_scrubber, timeRow, controls]];
+        pInner.axis = UILayoutConstraintAxisVertical;
+        pInner.spacing = 6;
+        [pInner setCustomSpacing:12 afterView:timeRow];
+        pInner.translatesAutoresizingMaskIntoConstraints = NO;
+        [playerCard addSubview:pInner];
+        [NSLayoutConstraint activateConstraints:@[
+            [pInner.topAnchor constraintEqualToAnchor:playerCard.topAnchor constant:16],
+            [pInner.bottomAnchor constraintEqualToAnchor:playerCard.bottomAnchor constant:-14],
+            [pInner.leadingAnchor constraintEqualToAnchor:playerCard.leadingAnchor constant:16],
+            [pInner.trailingAnchor constraintEqualToAnchor:playerCard.trailingAnchor constant:-16]
+        ]];
+        // Place the playback scrubber card right below the song header for instant access.
+        [_stack insertArrangedSubview:playerCard atIndex:1];
     }
-    [_play.heightAnchor constraintEqualToConstant:50].active = YES;
-    [_play addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
-    if (isLocal) [_stack addArrangedSubview:_play];
 
     // 7. Reset All Button
     UIButton *resetAll = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -543,8 +603,10 @@ static void MGMusicError(UIViewController *screen, NSString *message) {
     [super viewWillAppear:animated];
     [self.navigationController setToolbarHidden:YES animated:animated];
     [self refreshStreamStatus];
+    [self refreshScrubber];
     __weak typeof(self) weakSelf = self;
-    _statusTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(__unused NSTimer *t) {
+    _statusTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(__unused NSTimer *t) {
+        [weakSelf refreshScrubber];
         [weakSelf refreshStreamStatus];
     }];
 }
@@ -562,20 +624,71 @@ static void MGMusicError(UIViewController *screen, NSString *message) {
         : @"Saved for this track · applies live during Spotify playback.";
     _streamStatus.text = [NSString stringWithFormat:@"%@\n%@", live, hint];
 }
+- (void)refreshScrubber {
+    if (!_scrubber || _scrubbing) return;
+    MGSongPlayer *player = MGSongPlayer.shared;
+    BOOL isCurrent = [player.songID isEqual:self.song[@"id"]];
+    NSTimeInterval duration = isCurrent ? player.duration : 0;
+    NSTimeInterval current = isCurrent ? player.currentTime : 0;
+    _scrubber.enabled = isCurrent && duration > 0;
+    if (duration > 0) {
+        _scrubber.value = (float)(current / duration);
+        _elapsedLabel.text = MGFormatTime(current);
+        _remainingLabel.text = [@"-" stringByAppendingString:MGFormatTime(MAX(0, duration - current))];
+    } else {
+        _scrubber.value = 0;
+        _elapsedLabel.text = @"0:00";
+        _remainingLabel.text = @"-0:00";
+    }
+    _repeatBtn.tintColor = player.repeat ? MGAccentColor() : UIColor.secondaryLabelColor;
+}
+- (void)scrubberBegin:(UISlider *)slider {
+    (void)slider;
+    _scrubbing = YES;
+}
+- (void)scrubberChanged:(UISlider *)slider {
+    NSTimeInterval duration = MGSongPlayer.shared.duration;
+    if (duration <= 0) return;
+    NSTimeInterval target = (NSTimeInterval)slider.value * duration;
+    _elapsedLabel.text = MGFormatTime(target);
+    _remainingLabel.text = [@"-" stringByAppendingString:MGFormatTime(MAX(0, duration - target))];
+}
+- (void)scrubberEnd:(UISlider *)slider {
+    _scrubbing = NO;
+    NSTimeInterval duration = MGSongPlayer.shared.duration;
+    if (duration > 0 && [MGSongPlayer.shared.songID isEqual:self.song[@"id"]]) {
+        [MGSongPlayer.shared seekToTime:(NSTimeInterval)slider.value * duration];
+    }
+    [self refreshScrubber];
+}
+- (void)toggleRepeat {
+    MGSongPlayer.shared.repeat = !MGSongPlayer.shared.repeat;
+    [self refreshScrubber];
+}
+- (void)previousSong {
+    if (MGSongPlayer.shared.currentTime > 3.0 && [MGSongPlayer.shared.songID isEqual:self.song[@"id"]]) {
+        [MGSongPlayer.shared seekToTime:0];
+        return;
+    }
+    [MGSongPlayer.shared advance:-1 error:NULL];
+}
+- (void)nextSong { [MGSongPlayer.shared advance:1 error:NULL]; }
+- (void)stopSong { [MGSongPlayer.shared stop]; }
 - (void)playbackChanged:(NSNotification *)notification {
     (void)notification;
-    BOOL playing = [MGSongPlayer.shared.songID isEqual:self.song[@"id"]] && MGSongPlayer.shared.playing;
-    NSString *title = playing ? @"Pause" : @"Play Local Copy";
-    UIImage *icon = [UIImage systemImageNamed:playing ? @"pause.fill" : @"play.fill"];
-    if (@available(iOS 15.0, *)) {
-        UIButtonConfiguration *cfg = _play.configuration;
-        cfg.title = title;
-        cfg.image = icon;
-        _play.configuration = cfg;
-    } else {
-        [_play setTitle:title forState:UIControlStateNormal];
-        [_play setImage:icon forState:UIControlStateNormal];
+    if (self.followCurrentSong && MGSongPlayer.shared.currentSong &&
+        ![MGSongPlayer.shared.currentSong[@"id"] isEqual:self.song[@"id"]]) {
+        [self commitEffectsIfNeeded];
+        self.song = MGSongPlayer.shared.currentSong;
+        _saved = self.song;
+        [self displaySong];
+        return;
     }
+    BOOL playing = [MGSongPlayer.shared.songID isEqual:self.song[@"id"]] && MGSongPlayer.shared.playing;
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightBold];
+    [_play setImage:[UIImage systemImageNamed:playing ? @"pause.fill" : @"play.fill" withConfiguration:cfg] forState:UIControlStateNormal];
+    _play.accessibilityLabel = playing ? @"Pause" : @"Play";
+    [self refreshScrubber];
 }
 - (void)displaySong {
     _titleLabel.text = self.song[@"title"] ?: @"Untitled";
@@ -700,21 +813,21 @@ static void MGMusicError(UIViewController *screen, NSString *message) {
 }
 @end
 
-static void MGPresentEffects(UIViewController *presenter, NSDictionary *song, NSString *track) {
-    if (!song || !presenter.viewIfLoaded.window || presenter.presentedViewController) return;
-    MGSongEditor *editor=[MGSongEditor new]; editor.song=song; editor.spotifyTrack=track;
+static void MGPresentEffects(UIViewController *presenter, NSDictionary *song, NSString *track, BOOL follow) {
+    if (!song || !presenter.viewIfLoaded.window || (presenter.presentedViewController && !presenter.presentedViewController.isBeingDismissed)) return;
+    MGSongEditor *editor=[MGSongEditor new]; editor.song=song; editor.spotifyTrack=track; editor.followCurrentSong=follow;
     editor.navigationItem.leftBarButtonItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:editor action:@selector(closeEffects)];
     UINavigationController *nav=[[UINavigationController alloc] initWithRootViewController:editor];
     [presenter presentViewController:nav animated:YES completion:nil];
 }
 void MGShowCurrentSongEffects(UIViewController *presenter) {
-    MGPresentEffects(presenter,MGSongPlayer.shared.currentSong,nil);
+    MGPresentEffects(presenter,MGSongPlayer.shared.currentSong,MGSongPlayer.shared.currentSong[@"captureKey"],YES);
 }
 void MGShowSongEffects(UIWindow *window, NSDictionary *song) {
     if (!window || !song) return;
     UIViewController *presenter=window.rootViewController;
     while (presenter.presentedViewController && !presenter.presentedViewController.isBeingDismissed) presenter=presenter.presentedViewController;
-    MGPresentEffects(presenter,song,song[@"captureKey"]);
+    MGPresentEffects(presenter,song,song[@"captureKey"],NO);
 }
 void MGShowPlaylistTrackEffects(UIWindow *window, NSString *track, NSString *title, NSString *artist) {
     [MGSongStore.shared list:^(NSArray<NSDictionary *> *songs,NSError *error) {
@@ -731,55 +844,190 @@ void MGShowPlaylistTrackEffects(UIWindow *window, NSString *track, NSString *tit
         id<UIViewControllerTransitionCoordinator> transition=presenter.transitionCoordinator;
         if (transition && [transition animateAlongsideTransition:nil completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> context) {
             UIViewController *top=window.rootViewController;
-            while (top.presentedViewController) top=top.presentedViewController;
-            MGPresentEffects(top,song,track);
+            while (top.presentedViewController && !top.presentedViewController.isBeingDismissed) top=top.presentedViewController;
+            MGPresentEffects(top,song,track,NO);
         }]) return;
-        MGPresentEffects(presenter,song,track);
+        MGPresentEffects(presenter,song,track,NO);
     }];
 }
 
 @interface MGCapturePanel : UIViewController
 @end
 @implementation MGCapturePanel {
-    UILabel *_status, *_result;
+    UILabel *_modeBadge, *_status, *_result;
     UIButton *_toggle;
+    UISwitch *_silentSwitch, *_wifiSwitch, *_replaySwitch, *_fallbackSwitch;
     NSTimer *_refresh;
 }
-- (UILabel *)label {
-    UILabel *label = [UILabel new];
-    label.numberOfLines = 0;
-    label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-    label.adjustsFontForContentSizeCategory = YES;
-    return label;
+- (UIView *)makeCard {
+    UIView *card = [UIView new];
+    card.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    card.layer.cornerRadius = 20;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
+    card.layer.borderWidth = 0.5;
+    card.layer.borderColor = [UIColor.separatorColor colorWithAlphaComponent:0.35].CGColor;
+    return card;
+}
+- (UIView *)makeSwitchRow:(NSString *)title subtitle:(NSString *)subtitle outSwitch:(UISwitch *__strong *)outSwitch action:(SEL)action {
+    UILabel *t = [UILabel new];
+    t.text = title;
+    t.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    t.textColor = UIColor.labelColor;
+    t.numberOfLines = 0;
+
+    UILabel *sub = [UILabel new];
+    sub.text = subtitle;
+    sub.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+    sub.textColor = UIColor.secondaryLabelColor;
+    sub.numberOfLines = 0;
+
+    UIStackView *labels = [[UIStackView alloc] initWithArrangedSubviews:@[t, sub]];
+    labels.axis = UILayoutConstraintAxisVertical;
+    labels.spacing = 2;
+
+    UISwitch *sw = [UISwitch new];
+    sw.onTintColor = MGAccentColor();
+    [sw addTarget:self action:action forControlEvents:UIControlEventValueChanged];
+    [sw setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    *outSwitch = sw;
+
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[labels, sw]];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.alignment = UIStackViewAlignmentCenter;
+    row.spacing = 12;
+    return row;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"Wi-Fi recording";
-    self.view.backgroundColor = UIColor.systemBackgroundColor;
-    _status = [self label]; _result = [self label];
-    _result.textColor = UIColor.secondaryLabelColor;
-    _toggle = [UIButton buttonWithType:UIButtonTypeSystem];
-    [_toggle addTarget:self action:@selector(toggleSession) forControlEvents:UIControlEventTouchUpInside];
-    UILabel *hint = [self label];
-    hint.text = @"Start a session, approve the iOS prompt, then play a new track from the beginning. Completed songs appear in My Songs. Only app audio is saved, on this iPhone.";
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[_toggle, _status, _result, hint]];
-    stack.axis = UILayoutConstraintAxisVertical; stack.spacing = 16;
+    self.title = @"Offline Capture";
+    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+
+    UIScrollView *scroll = [UIScrollView new];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.alwaysBounceVertical = YES;
+    [self.view addSubview:scroll];
+
+    UIStackView *stack = [UIStackView new];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 14;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
-    UIScrollView *scroll = [UIScrollView new]; scroll.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:scroll]; [scroll addSubview:stack];
+    [scroll addSubview:stack];
+
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide, *content = scroll.contentLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor], [scroll.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
-        [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor], [scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
-        [stack.topAnchor constraintEqualToAnchor:content.topAnchor constant:16], [stack.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-16],
-        [stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:18], [stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-18],
-        [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-36]]];
+        [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+        [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+        [stack.topAnchor constraintEqualToAnchor:content.topAnchor constant:16],
+        [stack.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-24],
+        [stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
+        [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-32]
+    ]];
+
+    // Status Card
+    UIView *statusCard = [self makeCard];
+    _modeBadge = [UILabel new];
+    _modeBadge.font = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
+    _modeBadge.textColor = MGAccentColor();
+    _modeBadge.backgroundColor = [MGAccentColor() colorWithAlphaComponent:0.15];
+    _modeBadge.layer.cornerRadius = 9;
+    _modeBadge.clipsToBounds = YES;
+    [_modeBadge.heightAnchor constraintEqualToConstant:22].active = YES;
+
+    UIStackView *badgeRow = [[UIStackView alloc] initWithArrangedSubviews:@[_modeBadge, [UIView new]]];
+    badgeRow.axis = UILayoutConstraintAxisHorizontal;
+
+    _status = [UILabel new];
+    _status.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+    _status.textColor = UIColor.labelColor;
+    _status.numberOfLines = 0;
+
+    _result = [UILabel new];
+    _result.font = [UIFont systemFontOfSize:13 weight:UIFontWeightRegular];
+    _result.textColor = UIColor.secondaryLabelColor;
+    _result.numberOfLines = 0;
+
+    UIStackView *statusInner = [[UIStackView alloc] initWithArrangedSubviews:@[badgeRow, _status, _result]];
+    statusInner.axis = UILayoutConstraintAxisVertical;
+    statusInner.spacing = 8;
+    statusInner.translatesAutoresizingMaskIntoConstraints = NO;
+    [statusCard addSubview:statusInner];
+    [NSLayoutConstraint activateConstraints:@[
+        [statusInner.topAnchor constraintEqualToAnchor:statusCard.topAnchor constant:16],
+        [statusInner.bottomAnchor constraintEqualToAnchor:statusCard.bottomAnchor constant:-16],
+        [statusInner.leadingAnchor constraintEqualToAnchor:statusCard.leadingAnchor constant:16],
+        [statusInner.trailingAnchor constraintEqualToAnchor:statusCard.trailingAnchor constant:-16]
+    ]];
+    [stack addArrangedSubview:statusCard];
+
+    // Primary Start / Stop Button
+    _toggle = [UIButton buttonWithType:UIButtonTypeCustom];
+    _toggle.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
+    [_toggle setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    _toggle.layer.cornerRadius = 25;
+    _toggle.layer.cornerCurve = kCACornerCurveContinuous;
+    [_toggle.heightAnchor constraintEqualToConstant:50].active = YES;
+    [_toggle addTarget:self action:@selector(toggleSession) forControlEvents:UIControlEventTouchUpInside];
+    [stack addArrangedSubview:_toggle];
+
+    // Options Card
+    UIView *optionsCard = [self makeCard];
+    UIView *r1 = [self makeSwitchRow:@"Hands-free silent mode"
+                            subtitle:@"Mutes speakers while capturing via audio tap so you don't have to listen."
+                           outSwitch:&_silentSwitch
+                              action:@selector(silentChanged:)];
+    UIView *r2 = [self makeSwitchRow:@"Auto-switch to offline"
+                            subtitle:@"When Wi-Fi and mobile data drop, smoothly continue the current song from My Songs."
+                           outSwitch:&_fallbackSwitch
+                              action:@selector(fallbackChanged:)];
+    UIView *r3 = [self makeSwitchRow:@"Wi-Fi only capture"
+                            subtitle:@"Only capture songs when connected to Wi-Fi."
+                           outSwitch:&_wifiSwitch
+                              action:@selector(wifiChanged:)];
+    UIView *r4 = [self makeSwitchRow:@"Use iOS ReplayKit instead"
+                            subtitle:@"Fallback capture using the iOS screen-audio prompt if tap buffers stay at 0."
+                           outSwitch:&_replaySwitch
+                              action:@selector(replayChanged:)];
+
+    UIStackView *optInner = [[UIStackView alloc] initWithArrangedSubviews:@[r1, r2, r3, r4]];
+    optInner.axis = UILayoutConstraintAxisVertical;
+    optInner.spacing = 16;
+    optInner.translatesAutoresizingMaskIntoConstraints = NO;
+    [optionsCard addSubview:optInner];
+    [NSLayoutConstraint activateConstraints:@[
+        [optInner.topAnchor constraintEqualToAnchor:optionsCard.topAnchor constant:16],
+        [optInner.bottomAnchor constraintEqualToAnchor:optionsCard.bottomAnchor constant:-16],
+        [optInner.leadingAnchor constraintEqualToAnchor:optionsCard.leadingAnchor constant:16],
+        [optInner.trailingAnchor constraintEqualToAnchor:optionsCard.trailingAnchor constant:-16]
+    ]];
+    [stack addArrangedSubview:optionsCard];
+
+    UILabel *hint = [UILabel new];
+    hint.numberOfLines = 0;
+    hint.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    hint.textColor = UIColor.secondaryLabelColor;
+    hint.text = @"Start capture, then play a track or playlist from the beginning in Spotify. Songs missing up to 1.0 second still save cleanly into My Songs.";
+    [stack addArrangedSubview:hint];
 }
+- (void)silentChanged:(UISwitch *)sw { MGOfflineCapture.shared.silentMode = sw.on; [self refresh]; }
+- (void)wifiChanged:(UISwitch *)sw { MGOfflineCapture.shared.wifiOnly = sw.on; [self refresh]; }
+- (void)replayChanged:(UISwitch *)sw { MGOfflineCapture.shared.preferReplayKit = sw.on; [self refresh]; }
+- (void)fallbackChanged:(UISwitch *)sw { [[MGSettings shared] setValue:@(sw.on) forPreference:@"offlineAutoFallback"]; }
 - (void)refresh {
     MGOfflineCapture *capture = MGOfflineCapture.shared;
+    _silentSwitch.on = capture.silentMode;
+    _wifiSwitch.on = capture.wifiOnly;
+    _replaySwitch.on = capture.preferReplayKit;
+    _fallbackSwitch.on = [[MGSettings shared] flag:@"offlineAutoFallback"];
+    NSString *mode = capture.preferReplayKit ? @"  iOS ReplayKit  " : (capture.silentMode ? @"  Hands-Free Silent Tap  " : @"  Hands-Free Audio Tap  ");
+    _modeBadge.text = mode;
     _status.text = capture.status;
-    _result.text = capture.lastResult; _result.hidden = !_result.text.length;
-    [_toggle setTitle:capture.enabled ? @"Stop session" : @"Start Wi-Fi session" forState:UIControlStateNormal];
+    _result.text = capture.lastResult;
+    _result.hidden = !_result.text.length;
+    _toggle.backgroundColor = capture.enabled ? UIColor.systemRedColor : MGAccentColor();
+    [_toggle setTitle:capture.enabled ? @"Stop Capture" : @"Start Hands-Free Capture" forState:UIControlStateNormal];
 }
 - (void)toggleSession {
     MGOfflineCapture *capture = MGOfflineCapture.shared;
@@ -795,28 +1043,211 @@ void MGShowPlaylistTrackEffects(UIWindow *window, NSString *track, NSString *tit
 }
 @end
 
-@interface MGMusicViewController () <UIDocumentPickerDelegate>
+@interface MGSongCell : UITableViewCell
+@property (nonatomic, strong) UIView *artBox;
+@property (nonatomic, strong) CAGradientLayer *artGradient;
+@property (nonatomic, strong) UIImageView *artIcon;
+@property (nonatomic, strong) UILabel *titleLabel, *subtitleLabel;
+@property (nonatomic, strong) UIButton *effectsButton;
+@property (nonatomic, copy) void (^onEffectsTap)(void);
+- (void)configureWithSong:(NSDictionary *)song active:(BOOL)active playing:(BOOL)playing;
+@end
+
+@implementation MGSongCell
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    if ((self = [super initWithStyle:style reuseIdentifier:reuseIdentifier])) {
+        self.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+        _artBox = [UIView new];
+        _artBox.layer.cornerRadius = 11;
+        _artBox.layer.cornerCurve = kCACornerCurveContinuous;
+        _artBox.clipsToBounds = YES;
+        _artBox.translatesAutoresizingMaskIntoConstraints = NO;
+        _artGradient = [CAGradientLayer layer];
+        _artGradient.startPoint = CGPointMake(0, 0);
+        _artGradient.endPoint = CGPointMake(1, 1);
+        [_artBox.layer addSublayer:_artGradient];
+
+        _artIcon = [UIImageView new];
+        _artIcon.tintColor = UIColor.whiteColor;
+        _artIcon.contentMode = UIViewContentModeScaleAspectFit;
+        _artIcon.translatesAutoresizingMaskIntoConstraints = NO;
+        [_artBox addSubview:_artIcon];
+
+        _titleLabel = [UILabel new];
+        _titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+        _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+
+        _subtitleLabel = [UILabel new];
+        _subtitleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightRegular];
+        _subtitleLabel.textColor = UIColor.secondaryLabelColor;
+        _subtitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+
+        UIStackView *labels = [[UIStackView alloc] initWithArrangedSubviews:@[_titleLabel, _subtitleLabel]];
+        labels.axis = UILayoutConstraintAxisVertical;
+        labels.spacing = 2;
+        labels.translatesAutoresizingMaskIntoConstraints = NO;
+
+        _effectsButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        UIImageSymbolConfiguration *ecfg = [UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIImageSymbolWeightSemibold];
+        [_effectsButton setImage:[UIImage systemImageNamed:@"slider.horizontal.3" withConfiguration:ecfg] forState:UIControlStateNormal];
+        _effectsButton.tintColor = MGAccentColor();
+        _effectsButton.backgroundColor = [MGAccentColor() colorWithAlphaComponent:0.13];
+        _effectsButton.layer.cornerRadius = 17;
+        _effectsButton.layer.cornerCurve = kCACornerCurveContinuous;
+        _effectsButton.accessibilityLabel = @"Audio effects and playback bar";
+        _effectsButton.translatesAutoresizingMaskIntoConstraints = NO;
+        [_effectsButton addTarget:self action:@selector(effectsPressed) forControlEvents:UIControlEventTouchUpInside];
+
+        [self.contentView addSubview:_artBox];
+        [self.contentView addSubview:labels];
+        [self.contentView addSubview:_effectsButton];
+        [NSLayoutConstraint activateConstraints:@[
+            [_artBox.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:14],
+            [_artBox.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+            [_artBox.widthAnchor constraintEqualToConstant:46],
+            [_artBox.heightAnchor constraintEqualToConstant:46],
+            [_artBox.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:9],
+            [_artBox.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-9],
+            [_artIcon.centerXAnchor constraintEqualToAnchor:_artBox.centerXAnchor],
+            [_artIcon.centerYAnchor constraintEqualToAnchor:_artBox.centerYAnchor],
+            [labels.leadingAnchor constraintEqualToAnchor:_artBox.trailingAnchor constant:12],
+            [labels.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+            [labels.trailingAnchor constraintEqualToAnchor:_effectsButton.leadingAnchor constant:-10],
+            [_effectsButton.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-14],
+            [_effectsButton.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+            [_effectsButton.widthAnchor constraintEqualToConstant:34],
+            [_effectsButton.heightAnchor constraintEqualToConstant:34]
+        ]];
+    }
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _artGradient.frame = _artBox.bounds;
+}
+- (void)effectsPressed { if (self.onEffectsTap) self.onEffectsTap(); }
+- (void)configureWithSong:(NSDictionary *)song active:(BOOL)active playing:(BOOL)playing {
+    UIColor *accent = MGAccentColor();
+    _artGradient.colors = active
+        ? @[(id)[accent colorWithAlphaComponent:0.95].CGColor, (id)[accent colorWithAlphaComponent:0.50].CGColor]
+        : @[(id)[accent colorWithAlphaComponent:0.42].CGColor, (id)[UIColor.tertiarySystemFillColor colorWithAlphaComponent:0.85].CGColor];
+    UIImageSymbolConfiguration *icfg = [UIImageSymbolConfiguration configurationWithPointSize:18 weight:UIImageSymbolWeightSemibold];
+    _artIcon.image = [UIImage systemImageNamed:(active && playing) ? @"waveform" : @"music.note" withConfiguration:icfg];
+
+    _titleLabel.text = song[@"title"] ?: @"Untitled";
+    _titleLabel.textColor = active ? accent : UIColor.labelColor;
+
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    NSString *artist = song[@"artist"];
+    if (artist.length) [parts addObject:artist];
+    else if (song[@"captureKey"]) [parts addObject:@"On this iPhone"];
+
+    float rate = [song[@"rate"] floatValue] ?: 1.0f;
+    float bass = [song[@"bass"] floatValue];
+    int eq = (int)[song[@"eq"] integerValue];
+    if (fabsf(rate - 1.0f) >= 0.01f) [parts addObject:[NSString stringWithFormat:@"%.2f×", rate]];
+    if (bass >= 0.1f) [parts addObject:[NSString stringWithFormat:@"+%.0f dB", bass]];
+    if (eq > 0 && eq < MGEQPresetCount()) [parts addObject:[NSString stringWithUTF8String:MGEQPresetName(eq)]];
+    _subtitleLabel.text = parts.count ? [parts componentsJoinedByString:@" · "] : @"Offline copy";
+    _effectsButton.tintColor = accent;
+    _effectsButton.backgroundColor = [accent colorWithAlphaComponent:0.13];
+}
+@end
+
+@interface MGMusicViewController () <UIDocumentPickerDelegate, UITableViewDragDelegate, UITableViewDropDelegate>
 @end
 @implementation MGMusicViewController {
-    NSArray<NSDictionary *> *_songs;
+    NSMutableArray<NSDictionary *> *_songs;
     NSURLSessionTask *_task;
     BOOL _busy, _needsReload;
-    UILabel *_status;
-    UIBarButtonItem *_add;
+    UILabel *_status, *_headerCount;
+    UIBarButtonItem *_add, *_reorderItem;
 }
 - (void)viewDidLoad {
-    [super viewDidLoad]; self.title = @"My Songs";
+    [super viewDidLoad];
+    self.title = @"My Songs";
+    self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.tableView.rowHeight = 64;
+    self.tableView.dragInteractionEnabled = YES;
+    self.tableView.dragDelegate = self;
+    self.tableView.dropDelegate = self;
+    [self.tableView registerClass:MGSongCell.class forCellReuseIdentifier:@"Song"];
+
     _add = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(pick)];
     _add.accessibilityLabel = @"Import a song";
-    UIBarButtonItem *record = [[UIBarButtonItem alloc] initWithTitle:@"Record" style:UIBarButtonItemStylePlain target:self action:@selector(recordPanel)];
-    UIBarButtonItem *queue=[[UIBarButtonItem alloc] initWithTitle:@"Play" style:UIBarButtonItemStylePlain target:self action:@selector(queueMenu:)];
-    self.navigationItem.rightBarButtonItems = @[_add, record, queue];
+    UIBarButtonItem *record = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"record.circle"] style:UIBarButtonItemStylePlain target:self action:@selector(recordPanel)];
+    record.accessibilityLabel = @"Offline capture";
+    _reorderItem = [[UIBarButtonItem alloc] initWithTitle:@"Reorder" style:UIBarButtonItemStylePlain target:self action:@selector(toggleReorder)];
+    self.navigationItem.rightBarButtonItems = @[_add, record, _reorderItem];
+
+    [self buildHeader];
+
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(captured:) name:MGCapturedSongSaved object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(playbackUpdated:) name:MGSongPlaybackChanged object:nil];
     _status = [UILabel new]; _status.textAlignment = NSTextAlignmentCenter; _status.numberOfLines = 0;
     _status.textColor = UIColor.secondaryLabelColor; self.tableView.backgroundView = _status;
 }
+- (void)buildHeader {
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 102)];
+    _headerCount = [UILabel new];
+    _headerCount.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    _headerCount.textColor = UIColor.secondaryLabelColor;
+
+    UIButton *playAll = [UIButton buttonWithType:UIButtonTypeCustom];
+    UIButton *shuffle = [UIButton buttonWithType:UIButtonTypeCustom];
+    UIColor *accent = MGAccentColor();
+    if (@available(iOS 15.0, *)) {
+        UIButtonConfiguration *p = [UIButtonConfiguration filledButtonConfiguration];
+        p.title = @"Play All";
+        p.image = [UIImage systemImageNamed:@"play.fill"];
+        p.imagePadding = 8;
+        p.baseBackgroundColor = accent;
+        p.baseForegroundColor = UIColor.whiteColor;
+        p.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+        playAll.configuration = p;
+
+        UIButtonConfiguration *s = [UIButtonConfiguration tintedButtonConfiguration];
+        s.title = @"Shuffle";
+        s.image = [UIImage systemImageNamed:@"shuffle"];
+        s.imagePadding = 8;
+        s.baseBackgroundColor = accent;
+        s.baseForegroundColor = accent;
+        s.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+        shuffle.configuration = s;
+    } else {
+        [playAll setTitle:@"Play All" forState:UIControlStateNormal];
+        playAll.backgroundColor = accent;
+        playAll.layer.cornerRadius = 22;
+        [shuffle setTitle:@"Shuffle" forState:UIControlStateNormal];
+        shuffle.backgroundColor = [accent colorWithAlphaComponent:0.16];
+        [shuffle setTitleColor:accent forState:UIControlStateNormal];
+        shuffle.layer.cornerRadius = 22;
+    }
+    [playAll.heightAnchor constraintEqualToConstant:44].active = YES;
+    [shuffle.heightAnchor constraintEqualToConstant:44].active = YES;
+    [playAll addTarget:self action:@selector(playAllTapped) forControlEvents:UIControlEventTouchUpInside];
+    [shuffle addTarget:self action:@selector(shuffleTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[playAll, shuffle]];
+    buttons.axis = UILayoutConstraintAxisHorizontal;
+    buttons.distribution = UIStackViewDistributionFillEqually;
+    buttons.spacing = 12;
+
+    UIStackView *col = [[UIStackView alloc] initWithArrangedSubviews:@[_headerCount, buttons]];
+    col.axis = UILayoutConstraintAxisVertical;
+    col.spacing = 10;
+    col.translatesAutoresizingMaskIntoConstraints = NO;
+    [header addSubview:col];
+    [NSLayoutConstraint activateConstraints:@[
+        [col.topAnchor constraintEqualToAnchor:header.topAnchor constant:12],
+        [col.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:20],
+        [col.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-20]
+    ]];
+    self.tableView.tableHeaderView = header;
+}
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated]; [self.navigationController setToolbarHidden:YES animated:animated];
+    [self.tableView reloadData];
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
@@ -826,7 +1257,7 @@ void MGShowPlaylistTrackEffects(UIWindow *window, NSString *track, NSString *tit
     [MGSongStore.shared list:^(NSArray *songs, NSError *error) {
         [self setBusy:NO message:nil];
         if (error) { MGMusicError(self, error.localizedDescription); return; }
-        self->_songs = songs; [self.tableView reloadData]; [self updateStatus];
+        self->_songs = [songs mutableCopy]; [self.tableView reloadData]; [self updateStatus];
         if (self.driveItem && self.navigationController.topViewController == self) {
             NSDictionary *item = self.driveItem; self.driveItem = nil;
             for (NSDictionary *song in songs) if ([song[@"driveID"] isEqual:item[@"id"]]) { [self open:song]; return; }
@@ -834,31 +1265,48 @@ void MGShowPlaylistTrackEffects(UIWindow *window, NSString *track, NSString *tit
         }
     }];
 }
-- (void)dealloc { [_task cancel]; }
-- (void)updateStatus { _status.text = _songs.count ? nil : @"Tap + to import your first song."; }
+- (void)dealloc { [_task cancel]; [NSNotificationCenter.defaultCenter removeObserver:self]; }
+- (void)playbackUpdated:(NSNotification *)note { (void)note; [self.tableView reloadData]; }
+- (void)updateStatus {
+    _status.text = _songs.count ? nil : @"Tap + to import or tap Record to capture songs for offline play.";
+    _headerCount.text = _songs.count
+        ? [NSString stringWithFormat:@"%lu offline %@ · hold & drag to reorder",
+            (unsigned long)_songs.count, _songs.count == 1 ? @"song" : @"songs"]
+        : @"No offline songs yet";
+}
 - (void)setBusy:(BOOL)busy message:(NSString *)message {
     _busy = busy; _add.enabled = !busy; self.tableView.allowsSelection = !busy;
     self.navigationItem.prompt = busy ? message : nil;
     if (busy) _status.text = nil; else [self updateStatus];
 }
+- (void)toggleReorder {
+    BOOL next = !self.tableView.editing;
+    [self.tableView setEditing:next animated:YES];
+    _reorderItem.title = next ? @"Done" : @"Reorder";
+}
+- (void)persistOrder {
+    NSMutableArray<NSString *> *ids = [NSMutableArray arrayWithCapacity:_songs.count];
+    for (NSDictionary *song in _songs) if (song[@"id"]) [ids addObject:song[@"id"]];
+    [MGSongStore.shared saveOrder:ids completion:nil];
+}
+- (void)playAllTapped {
+    if (!_songs.count || _busy) return;
+    NSError *error = nil;
+    if (![MGSongPlayer.shared playSongs:_songs startingAt:0 shuffled:NO seekTo:0 error:&error])
+        MGMusicError(self, error.localizedDescription ?: @"Could not open saved audio.");
+}
+- (void)shuffleTapped {
+    if (!_songs.count || _busy) return;
+    NSError *error = nil;
+    if (![MGSongPlayer.shared playSongs:_songs startingAt:0 shuffled:YES seekTo:0 error:&error])
+        MGMusicError(self, error.localizedDescription ?: @"Could not open saved audio.");
+}
 - (void)open:(NSDictionary *)song {
     _needsReload = YES;
-    MGSongEditor *editor = [MGSongEditor new]; editor.song = song;
+    MGSongEditor *editor = [MGSongEditor new];
+    editor.song = song;
+    editor.spotifyTrack = song[@"captureKey"];
     [self.navigationController pushViewController:editor animated:YES];
-}
-- (void)queueMenu:(UIBarButtonItem *)button {
-    if (!_songs.count || _busy) return;
-    UIAlertController *menu=[UIAlertController alertControllerWithTitle:@"My Songs" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    for (NSString *title in @[@"Play all",@"Shuffle"]) {
-        [menu addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-            NSError *error=nil;
-            if (![MGSongPlayer.shared playSongs:self->_songs shuffled:[title isEqual:@"Shuffle"] error:&error])
-                MGMusicError(self,error.localizedDescription ?: @"Could not open saved audio.");
-        }]];
-    }
-    [menu addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    menu.popoverPresentationController.barButtonItem=button;
-    [self presentViewController:menu animated:YES completion:nil];
 }
 - (void)recordPanel {
     [self.navigationController pushViewController:[MGCapturePanel new] animated:YES];
@@ -867,7 +1315,7 @@ void MGShowPlaylistTrackEffects(UIWindow *window, NSString *track, NSString *tit
     (void)note;
     [MGSongStore.shared list:^(NSArray *songs, NSError *error) {
         if (error) { self->_needsReload = YES; return; }
-        self->_songs = songs; [self.tableView reloadData]; [self updateStatus];
+        self->_songs = [songs mutableCopy]; [self.tableView reloadData]; [self updateStatus];
     }];
 }
 - (void)pick {
@@ -883,7 +1331,10 @@ void MGShowPlaylistTrackEffects(UIWindow *window, NSString *track, NSString *tit
     [MGSongStore.shared importURL:url name:name driveID:driveID completion:^(NSDictionary *song, NSError *error) {
         [self setBusy:NO message:nil];
         if (!song) { MGMusicError(self, error.localizedDescription ?: @"Could not read this audio file."); return; }
-        self->_songs = [(self->_songs ?: @[]) arrayByAddingObject:song]; [self.tableView reloadData]; [self updateStatus];
+        if (!self->_songs) self->_songs = [NSMutableArray array];
+        [self->_songs addObject:song];
+        [self persistOrder];
+        [self.tableView reloadData]; [self updateStatus];
         if (self.navigationController.topViewController == self && self.view.window) [self open:song];
     }];
 }
@@ -903,27 +1354,69 @@ void MGShowPlaylistTrackEffects(UIWindow *window, NSString *track, NSString *tit
     (void)table; (void)section; return (NSInteger)_songs.count;
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
-    UITableViewCell *cell = [table dequeueReusableCellWithIdentifier:@"Song"] ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"Song"];
-    NSDictionary *song = _songs[path.row]; cell.textLabel.text = song[@"title"];
-    cell.detailTextLabel.text = song[@"captureKey"] ? ([song[@"artist"] length] ? [@"On this iPhone · " stringByAppendingString:song[@"artist"]] : @"On this iPhone") : song[@"artist"]; cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    MGSongCell *cell = [table dequeueReusableCellWithIdentifier:@"Song" forIndexPath:path];
+    NSDictionary *song = _songs[(NSUInteger)path.row];
+    BOOL active = [MGSongPlayer.shared.songID isEqual:song[@"id"]];
+    [cell configureWithSong:song active:active playing:MGSongPlayer.shared.playing];
+    __weak typeof(self) weakSelf = self;
+    cell.onEffectsTap = ^{ [weakSelf open:song]; };
     return cell;
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
-    [table deselectRowAtIndexPath:path animated:YES]; [self open:_songs[path.row]];
+    [table deselectRowAtIndexPath:path animated:YES];
+    NSDictionary *song = _songs[(NSUInteger)path.row];
+    if ([MGSongPlayer.shared.songID isEqual:song[@"id"]]) {
+        [self open:song];
+        return;
+    }
+    NSError *error = nil;
+    if (![MGSongPlayer.shared playSongs:_songs startingAt:(NSUInteger)path.row shuffled:NO seekTo:0 error:&error]) {
+        MGMusicError(self, error.localizedDescription ?: @"Could not open saved audio.");
+    }
 }
 - (BOOL)tableView:(UITableView *)table canEditRowAtIndexPath:(NSIndexPath *)path {
     (void)table; (void)path; return !_busy;
 }
+- (BOOL)tableView:(UITableView *)table canMoveRowAtIndexPath:(NSIndexPath *)path {
+    (void)table; (void)path; return !_busy;
+}
+- (void)tableView:(UITableView *)table moveRowAtIndexPath:(NSIndexPath *)src toIndexPath:(NSIndexPath *)dst {
+    (void)table;
+    if (src.row == dst.row || (NSUInteger)src.row >= _songs.count || (NSUInteger)dst.row >= _songs.count) return;
+    NSDictionary *item = _songs[(NSUInteger)src.row];
+    [_songs removeObjectAtIndex:(NSUInteger)src.row];
+    [_songs insertObject:item atIndex:(NSUInteger)dst.row];
+    [self persistOrder];
+}
+- (NSArray<UIDragItem *> *)tableView:(UITableView *)tableView itemsForBeginningDragSession:(id<UIDragSession>)session atIndexPath:(NSIndexPath *)indexPath {
+    (void)tableView; (void)session;
+    if (_busy || (NSUInteger)indexPath.row >= _songs.count) return @[];
+    NSString *songID = _songs[(NSUInteger)indexPath.row][@"id"] ?: @"";
+    NSItemProvider *provider = [[NSItemProvider alloc] initWithObject:songID];
+    UIDragItem *item = [[UIDragItem alloc] initWithItemProvider:provider];
+    item.localObject = _songs[(NSUInteger)indexPath.row];
+    return @[item];
+}
+- (UITableViewDropProposal *)tableView:(UITableView *)tableView dropSessionDidUpdate:(id<UIDropSession>)session withDestinationIndexPath:(NSIndexPath *)destinationIndexPath {
+    (void)tableView; (void)destinationIndexPath;
+    if (!session.localDragSession) return [[UITableViewDropProposal alloc] initWithDropOperation:UIDropOperationCancel];
+    return [[UITableViewDropProposal alloc] initWithDropOperation:UIDropOperationMove intent:UITableViewDropIntentInsertAtDestinationIndexPath];
+}
+- (void)tableView:(UITableView *)tableView performDropWithCoordinator:(id<UITableViewDropCoordinator>)coordinator {
+    (void)tableView; (void)coordinator;
+    // Local single-row moves are handled automatically via moveRowAtIndexPath:toIndexPath:.
+}
 - (void)tableView:(UITableView *)table commitEditingStyle:(UITableViewCellEditingStyle)style forRowAtIndexPath:(NSIndexPath *)path {
     if (style != UITableViewCellEditingStyleDelete || _busy) return;
-    NSDictionary *song = _songs[path.row];
+    NSDictionary *song = _songs[(NSUInteger)path.row];
     [self setBusy:YES message:@"Removing song…"];
     [MGSongStore.shared remove:song completion:^(NSError *error) {
         [self setBusy:NO message:nil];
         if (error) { MGMusicError(self, error.localizedDescription); return; }
         if (song[@"captureKey"]) [MGOfflineCapture.shared forgetSong:song];
         if ([MGSongPlayer.shared.songID isEqual:song[@"id"]]) [MGSongPlayer.shared stop];
-        NSMutableArray *remaining = [self->_songs mutableCopy]; [remaining removeObject:song]; self->_songs = remaining;
+        [self->_songs removeObject:song];
+        [self persistOrder];
         [table reloadData]; [self updateStatus];
     }];
 }

@@ -34,6 +34,10 @@ NSString *const MGSongPlaybackChanged = @"com.custom.mangaglass.playbackChanged"
     NSUInteger _generation;
     NSArray<NSDictionary *> *_queue;
     NSUInteger _position;
+    AVAudioFramePosition _startFrame;
+    AVAudioFramePosition _totalFrames;
+    double _sampleRate;
+    NSTimeInterval _pausedTime;
 }
 + (instancetype)shared {
     static MGSongPlayer *player;
@@ -61,6 +65,28 @@ NSString *const MGSongPlaybackChanged = @"com.custom.mangaglass.playbackChanged"
     dispatch_async(dispatch_get_main_queue(), ^{ if (notice.object == self->_engine) [self stop]; });
 }
 - (BOOL)playing { return _engine.isRunning && _node.isPlaying; }
+- (NSTimeInterval)duration {
+    return (_sampleRate > 0 && _totalFrames > 0) ? (NSTimeInterval)_totalFrames / _sampleRate : 0;
+}
+- (NSTimeInterval)currentTime {
+    NSTimeInterval total = self.duration;
+    if (total <= 0) return 0;
+    if (self.playing) {
+        AVAudioTime *nodeTime = _node.lastRenderTime;
+        AVAudioTime *playerTime = nodeTime ? [_node playerTimeForNodeTime:nodeTime] : nil;
+        if (playerTime && playerTime.sampleRate > 0) {
+            double frames = (double)_startFrame + (double)playerTime.sampleTime;
+            NSTimeInterval t = frames / _sampleRate;
+            if (t < 0) t = 0;
+            if (t > total) t = total;
+            return t;
+        }
+    }
+    NSTimeInterval t = _pausedTime;
+    if (t < 0) t = 0;
+    if (t > total) t = total;
+    return t;
+}
 - (void)notify { [NSNotificationCenter.defaultCenter postNotificationName:MGSongPlaybackChanged object:self]; }
 - (void)stop { _queue=nil; [self resetEngine]; }
 - (void)resetEngine {
@@ -70,6 +96,7 @@ NSString *const MGSongPlaybackChanged = @"com.custom.mangaglass.playbackChanged"
     [_node stop];
     [_engine stop];
     _engine = nil; _node = nil; _file = nil; _speed = nil; _eq = nil; _limiter = nil; _songID = nil; _currentSong=nil;
+    _startFrame = 0; _totalFrames = 0; _sampleRate = 0; _pausedTime = 0;
     [self notify];
 }
 - (void)apply:(NSDictionary *)song {
@@ -105,9 +132,43 @@ NSString *const MGSongPlaybackChanged = @"com.custom.mangaglass.playbackChanged"
     _eq.bypass = (settings.eq == 0 && settings.bass < 0.05f);
     _limiter.bypass = _eq.bypass;
 }
+- (void)scheduleFromFrame:(AVAudioFramePosition)startFrame generation:(NSUInteger)generation {
+    if (!_file || !_node || startFrame >= _totalFrames) return;
+    AVAudioFrameCount remaining = (AVAudioFrameCount)(_totalFrames - startFrame);
+    __weak typeof(self) weakSelf = self;
+    [_node scheduleSegment:_file startingFrame:startFrame frameCount:remaining atTime:nil
+        completionCallbackType:AVAudioPlayerNodeCompletionDataPlayedBack completionHandler:^(AVAudioPlayerNodeCompletionCallbackType type) {
+        (void)type;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) owner = weakSelf;
+            if (owner && owner->_generation == generation && ![owner advance:1 error:NULL]) [owner stop];
+        });
+    }];
+}
+- (void)seekToTime:(NSTimeInterval)seconds {
+    if (!_engine || !_node || !_file || _sampleRate <= 0 || _totalFrames <= 0) return;
+    NSTimeInterval total = self.duration;
+    if (!isfinite(seconds) || seconds < 0) seconds = 0;
+    if (seconds > total - 0.15) seconds = MAX(0, total - 0.15);
+    AVAudioFramePosition target = (AVAudioFramePosition)llround(seconds * _sampleRate);
+    if (target < 0) target = 0;
+    if (target >= _totalFrames) target = _totalFrames - 1;
+    BOOL wasPlaying = self.playing;
+    NSUInteger generation = ++_generation;
+    [_node stop];
+    _startFrame = target;
+    _pausedTime = (NSTimeInterval)target / _sampleRate;
+    [self scheduleFromFrame:target generation:generation];
+    if (wasPlaying) {
+        if (!_engine.isRunning) [_engine startAndReturnError:NULL];
+        [_node play];
+    }
+    [self notify];
+}
 - (BOOL)toggle:(NSDictionary *)song error:(NSError **)error {
     if ([_songID isEqual:song[@"id"]]) {
         if (self.playing) {
+            _pausedTime = self.currentTime;
             [_node pause]; [_engine pause];
         } else {
             if (![_engine startAndReturnError:error]) { [self stop]; return NO; }
@@ -116,15 +177,22 @@ NSString *const MGSongPlaybackChanged = @"com.custom.mangaglass.playbackChanged"
         [self notify]; return YES;
     }
     _queue=nil;
-    return [self startSong:song error:error];
+    return [self startSong:song seekTo:0 error:error];
 }
 - (BOOL)playSongs:(NSArray<NSDictionary *> *)songs shuffled:(BOOL)shuffle error:(NSError **)error {
+    return [self playSongs:songs startingAt:0 shuffled:shuffle seekTo:0 error:error];
+}
+- (BOOL)playSongs:(NSArray<NSDictionary *> *)songs startingAt:(NSUInteger)index shuffled:(BOOL)shuffle seekTo:(NSTimeInterval)seconds error:(NSError **)error {
     if (!songs.count) return NO;
     NSMutableArray *order=[songs mutableCopy];
-    if (shuffle) for (NSUInteger i=order.count;i>1;--i)
-        [order exchangeObjectAtIndex:i-1 withObjectAtIndex:arc4random_uniform((uint32_t)i)];
-    _queue=[order copy]; _position=0;
-    return [self advance:0 error:error];
+    NSUInteger startIndex = index < order.count ? index : 0;
+    if (shuffle) {
+        for (NSUInteger i=order.count;i>1;--i)
+            [order exchangeObjectAtIndex:i-1 withObjectAtIndex:arc4random_uniform((uint32_t)i)];
+        startIndex = 0;
+    }
+    _queue=[order copy]; _position=startIndex;
+    return [self startSong:_queue[_position] seekTo:seconds error:error];
 }
 - (BOOL)advance:(NSInteger)step error:(NSError **)error {
     if (!_queue.count) return NO;
@@ -135,9 +203,9 @@ NSString *const MGSongPlaybackChanged = @"com.custom.mangaglass.playbackChanged"
         position=0;
     }
     _position=(NSUInteger)position;
-    return [self startSong:_queue[_position] error:error];
+    return [self startSong:_queue[_position] seekTo:0 error:error];
 }
-- (BOOL)startSong:(NSDictionary *)song error:(NSError **)error {
+- (BOOL)startSong:(NSDictionary *)song seekTo:(NSTimeInterval)seconds error:(NSError **)error {
     [self resetEngine];
     NSURL *url = [MGSongStore.shared audioURL:song];
     if (!url) return NO;
@@ -151,6 +219,8 @@ NSString *const MGSongPlaybackChanged = @"com.custom.mangaglass.playbackChanged"
         return NO;
     }
     _engine = engine; _file = file; _node = [AVAudioPlayerNode new];
+    _totalFrames = file.length;
+    _sampleRate = file.processingFormat.sampleRate;
     _speed = [AVAudioUnitVarispeed new]; _eq = [[AVAudioUnitEQ alloc] initWithNumberOfBands:MG_DSP_FILTERS];
     AudioComponentDescription limDesc = {kAudioUnitType_Effect, kAudioUnitSubType_PeakLimiter, kAudioUnitManufacturer_Apple, 0, 0};
     _limiter = [[AVAudioUnitEffect alloc] initWithAudioComponentDescription:limDesc];
@@ -173,15 +243,14 @@ NSString *const MGSongPlaybackChanged = @"com.custom.mangaglass.playbackChanged"
     [self apply:song];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(configurationChanged:) name:AVAudioEngineConfigurationChangeNotification object:_engine];
     if (![_engine startAndReturnError:error]) { [self stop]; return NO; }
+    NSTimeInterval total = self.duration;
+    if (!isfinite(seconds) || seconds < 0) seconds = 0;
+    if (total > 0.5 && seconds > total - 0.5) seconds = 0;
+    _startFrame = (_sampleRate > 0) ? (AVAudioFramePosition)llround(seconds * _sampleRate) : 0;
+    if (_startFrame >= _totalFrames) _startFrame = 0;
+    _pausedTime = (_sampleRate > 0) ? (NSTimeInterval)_startFrame / _sampleRate : 0;
     NSUInteger generation = ++_generation;
-    __weak typeof(self) weakSelf = self;
-    [_node scheduleFile:_file atTime:nil completionCallbackType:AVAudioPlayerNodeCompletionDataPlayedBack completionHandler:^(AVAudioPlayerNodeCompletionCallbackType type) {
-        (void)type;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            typeof(self) owner = weakSelf;
-            if (owner && owner->_generation == generation && ![owner advance:1 error:NULL]) [owner stop];
-        });
-    }];
+    [self scheduleFromFrame:_startFrame generation:generation];
     [_node play]; [self notify];
     return YES;
 }

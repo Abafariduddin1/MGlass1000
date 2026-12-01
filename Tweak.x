@@ -107,7 +107,7 @@ static void MGStylePill(UIVisualEffectView *surface, CGFloat radius) {
 #define MG_STRINGIFY_RAW(x) #x
 #define MG_STRINGIFY(x) MG_STRINGIFY_RAW(x)
 static char MGDockCoordinatorKey, MGHomeFooterKey, MGConcealedDockKey, MGTrackMenuBarKey;
-NSString *MGInstalledBuildDisplay(void) { return @"MangaGlass 3.5.0 · " @MG_STRINGIFY(MG_BUILD_SHA); }
+NSString *MGInstalledBuildDisplay(void) { return @"MangaGlass 3.6.0 · " @MG_STRINGIFY(MG_BUILD_SHA); }
 
 static void MGPlaceVersionFooter(UIScrollView *scroll) {
     UILabel *label=objc_getAssociatedObject(scroll,&MGHomeFooterKey);
@@ -173,6 +173,8 @@ static BOOL MGSpotifyWindow(UIWindow *window) {
 @property (nonatomic, strong) MGMiniArtworkView *playerArtwork;
 @property (nonatomic, strong) UIButton *pauseButton, *nextButton;
 @property (nonatomic, strong) UILabel *trackName, *artistName;
+@property (nonatomic, strong) UIView *playerProgressTrack, *playerProgressFill;
+@property (nonatomic, strong) NSTimer *progressTimer;
 @property (nonatomic, strong) UIPanGestureRecognizer *pan;
 @property (nonatomic) BOOL queued, refreshing, appearanceDirty;
 @property (nonatomic) CGPoint floatingCenter;
@@ -288,7 +290,7 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
         for (NSString *name in @[MGSettingsDidChangeNotification,UIAccessibilityReduceTransparencyStatusDidChangeNotification,UIDeviceOrientationDidChangeNotification,UIApplicationDidBecomeActiveNotification,UIApplicationWillResignActiveNotification,MGSongPlaybackChanged]) [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(changed:) name:name object:nil];
     } return self;
 }
-- (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
+- (void)dealloc { [self.progressTimer invalidate]; [[NSNotificationCenter defaultCenter] removeObserver:self]; }
 - (void)changed:(NSNotification *)notification {
     if (MGIsAppearancePreference(notification.userInfo[@"key"]) || [notification.name isEqual:UIAccessibilityReduceTransparencyStatusDidChangeNotification]) {
         self.appearanceDirty=YES;
@@ -543,10 +545,28 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     return button;
 }
+- (void)updateMiniProgress {
+    if (!self.playerProgressTrack || self.playerSurface.hidden) return;
+    NSTimeInterval dur=MGSongPlayer.shared.duration;
+    NSTimeInterval cur=MGSongPlayer.shared.currentTime;
+    CGFloat frac=(dur>0) ? (CGFloat)MIN(1.0,MAX(0.0,cur/dur)) : 0;
+    CGRect bounds=self.playerProgressTrack.bounds;
+    self.playerProgressFill.frame=CGRectMake(0,0,CGRectGetWidth(bounds)*frac,CGRectGetHeight(bounds));
+    self.playerProgressFill.backgroundColor=MGAccentColor();
+}
+- (void)syncProgressTimer {
+    BOOL need=MGSongPlayer.shared.playing && !self.playerSurface.hidden;
+    if (need && !self.progressTimer) {
+        __weak typeof(self) weakSelf=self;
+        self.progressTimer=[NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(__unused NSTimer *t){ [weakSelf updateMiniProgress]; }];
+    } else if (!need && self.progressTimer) {
+        [self.progressTimer invalidate]; self.progressTimer=nil;
+    }
+}
 - (void)updatePlayerAbove:(CGFloat)dockTop originX:(CGFloat)originX width:(CGFloat)width {
     NSDictionary *song=MGSongPlayer.shared.currentSong;
     self.playerSurface.hidden=!song;
-    if (!song) return;
+    if (!song) { [self syncProgressTimer]; return; }
     CGFloat height=62;
     if (!self.playerSurface) {
         self.playerSurface=[[UIVisualEffectView alloc] initWithEffect:nil];
@@ -554,8 +574,8 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
         MGStylePill(self.playerSurface,height/2);
 
         self.playerTapArea=[UIControl new];
-        self.playerTapArea.accessibilityLabel=@"Audio effects and playback options";
-        [self.playerTapArea addTarget:self action:@selector(songMenu:) forControlEvents:UIControlEventTouchUpInside];
+        self.playerTapArea.accessibilityLabel=@"Open playback scrubber and audio effects";
+        [self.playerTapArea addTarget:self action:@selector(openNowPlaying) forControlEvents:UIControlEventTouchUpInside];
 
         self.playerArtwork=[MGMiniArtworkView new];
         self.trackName=[UILabel new];
@@ -575,16 +595,27 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
         self.pauseButton=[self miniButton:@"pause.fill" pointSize:19 label:@"Pause" action:@selector(toggleSong)];
         self.nextButton=[self miniButton:@"forward.fill" pointSize:17 label:@"Next" action:@selector(nextSong)];
 
+        self.playerProgressTrack=[UIView new];
+        self.playerProgressTrack.userInteractionEnabled=NO;
+        self.playerProgressTrack.backgroundColor=[UIColor.whiteColor colorWithAlphaComponent:0.16];
+        self.playerProgressTrack.layer.cornerRadius=1.25;
+        self.playerProgressTrack.clipsToBounds=YES;
+        self.playerProgressFill=[UIView new];
+        self.playerProgressFill.userInteractionEnabled=NO;
+        self.playerProgressFill.backgroundColor=MGAccentColor();
+        [self.playerProgressTrack addSubview:self.playerProgressFill];
+
         [self.playerSurface.contentView addSubview:self.playerTapArea];
         [self.playerSurface.contentView addSubview:self.pauseButton];
         [self.playerSurface.contentView addSubview:self.nextButton];
+        [self.playerSurface.contentView addSubview:self.playerProgressTrack];
         [self.window addSubview:self.playerSurface];
     }
     self.trackName.text=song[@"title"] ?: @"Untitled";
     self.trackName.textColor=MGTextColor();
     NSString *artist=song[@"artist"];
-    self.artistName.text=artist.length ? artist : @"My Songs";
-    self.artistName.textColor=[MGTextColor() colorWithAlphaComponent:0.60];
+    self.artistName.text=artist.length ? artist : @"My Songs · tap for controls";
+    self.artistName.textColor=[MGTextColor() colorWithAlphaComponent:0.62];
     BOOL playing=MGSongPlayer.shared.playing;
     UIImageSymbolConfiguration *pcfg=[UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightBold];
     [self.pauseButton setImage:[UIImage systemImageNamed:playing ? @"pause.fill" : @"play.fill" withConfiguration:pcfg] forState:UIControlStateNormal];
@@ -593,42 +624,35 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     self.pauseButton.accessibilityLabel=playing ? @"Pause" : @"Play";
 
     CGFloat anchorTop=dockTop;
-    CGRect spotifyBar=MGSpotifyMiniPlayerFrame(self.window);
+    CGRect spotifyBar=MGSpotifyMiniPlayerFrame(self.window,dockTop);
     if (!CGRectIsNull(spotifyBar) && CGRectGetMinY(spotifyBar)<anchorTop) {
         anchorTop=CGRectGetMinY(spotifyBar);
     }
-    CGFloat playerY=MAX(self.window.safeAreaInsets.top+8,anchorTop-height-8);
+    CGFloat playerY=MAX(self.window.safeAreaInsets.top+8,anchorTop-height-10);
     self.playerSurface.frame=CGRectMake(originX,playerY,width,height);
 
     CGFloat btnW=42, rightPad=8;
-    self.nextButton.frame=CGRectMake(width-rightPad-btnW,0,btnW,height);
-    self.pauseButton.frame=CGRectMake(CGRectGetMinX(self.nextButton.frame)-btnW,0,btnW,height);
+    self.nextButton.frame=CGRectMake(width-rightPad-btnW,0,btnW,height-4);
+    self.pauseButton.frame=CGRectMake(CGRectGetMinX(self.nextButton.frame)-btnW,0,btnW,height-4);
     CGFloat tapW=MAX(0,CGRectGetMinX(self.pauseButton.frame));
-    self.playerTapArea.frame=CGRectMake(0,0,tapW,height);
-    self.playerArtwork.frame=CGRectMake(10,(height-44)/2,44,44);
+    self.playerTapArea.frame=CGRectMake(0,0,tapW,height-4);
+    self.playerArtwork.frame=CGRectMake(10,(height-46)/2,44,44);
     CGFloat textX=CGRectGetMaxX(self.playerArtwork.frame)+12;
     CGFloat textW=MAX(0,tapW-textX-8);
-    self.trackName.frame=CGRectMake(textX,12,textW,19);
-    self.artistName.frame=CGRectMake(textX,32,textW,17);
+    self.trackName.frame=CGRectMake(textX,11,textW,19);
+    self.artistName.frame=CGRectMake(textX,31,textW,17);
+    self.playerProgressTrack.frame=CGRectMake(24,height-5,MAX(0,width-48),2.5);
+    [self updateMiniProgress];
+    [self syncProgressTimer];
     [self.window bringSubviewToFront:self.playerSurface];
 }
 - (void)toggleSong { [MGSongPlayer.shared toggle:MGSongPlayer.shared.currentSong error:NULL]; }
 - (void)previousSong { [MGSongPlayer.shared advance:-1 error:NULL]; }
 - (void)nextSong { [MGSongPlayer.shared advance:1 error:NULL]; }
-- (void)songMenu:(UIView *)source {
+- (void)openNowPlaying {
     UIViewController *root=self.window.rootViewController;
     if (!root || (root.presentedViewController && !root.presentedViewController.isBeingDismissed)) return;
-    UIAlertController *menu=[UIAlertController alertControllerWithTitle:MGSongPlayer.shared.currentSong[@"title"] ?: @"My Songs" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    [menu addAction:[UIAlertAction actionWithTitle:@"Audio effects" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a){
-        [menu dismissViewControllerAnimated:YES completion:^{ MGShowCurrentSongEffects(root); }];
-    }]];
-    [menu addAction:[UIAlertAction actionWithTitle:@"Previous song" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a){ [self previousSong]; }]];
-    NSString *repeat=MGSongPlayer.shared.repeat ? @"Turn repeat off" : @"Repeat queue";
-    [menu addAction:[UIAlertAction actionWithTitle:repeat style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a){ MGSongPlayer.shared.repeat=!MGSongPlayer.shared.repeat; }]];
-    [menu addAction:[UIAlertAction actionWithTitle:@"Stop playback" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *a){ [MGSongPlayer.shared stop]; }]];
-    [menu addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    menu.popoverPresentationController.sourceView=source; menu.popoverPresentationController.sourceRect=source.bounds;
-    [root presentViewController:menu animated:YES completion:nil];
+    MGShowCurrentSongEffects(root);
 }
 - (void)syncSelection {
     NSInteger selected=-1;
@@ -679,6 +703,7 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
 }
 - (void)hideCustomDock {
     self.cover.hidden=YES; self.searchSurface.hidden=YES; self.playerSurface.hidden=YES; self.button.hidden=YES;
+    [self syncProgressTimer];
     [self closeMenu];
 }
 - (void)updateDock {
