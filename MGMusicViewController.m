@@ -1,6 +1,7 @@
 #import "MGMusicViewController.h"
 #import "MGAudioDSP.h"
 #import "MGGlass.h"
+#import "MGSettings.h"
 #import "MGSongStore.h"
 #import "MGOfflineCapture.h"
 #import "MGSongPlayer.h"
