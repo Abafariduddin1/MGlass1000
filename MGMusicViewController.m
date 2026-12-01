@@ -184,6 +184,12 @@ static void MGPresentEffects(UIViewController *presenter, NSDictionary *song, NS
 void MGShowCurrentSongEffects(UIViewController *presenter) {
     MGPresentEffects(presenter,MGSongPlayer.shared.currentSong,nil);
 }
+void MGShowSongEffects(UIWindow *window, NSDictionary *song) {
+    if (!window || !song) return;
+    UIViewController *presenter=window.rootViewController;
+    while (presenter.presentedViewController && !presenter.presentedViewController.isBeingDismissed) presenter=presenter.presentedViewController;
+    MGPresentEffects(presenter,song,song[@"captureKey"]);
+}
 void MGShowPlaylistTrackEffects(UIWindow *window, NSString *track, NSString *title, NSString *artist) {
     [MGSongStore.shared list:^(NSArray<NSDictionary *> *songs,NSError *error) {
         UIViewController *presenter=window.rootViewController;

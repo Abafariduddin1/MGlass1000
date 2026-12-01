@@ -7,6 +7,8 @@
 
 void MGShowCurrentSongEffects(UIViewController *presenter);
 
+void MGShowSongEffects(UIWindow *window, NSDictionary *song);
+
 void MGShowPlaylistTrackEffects(UIWindow *window, NSString *track, NSString *title, NSString *artist);
 
 NSString *MGInstalledBuildDisplay(void);

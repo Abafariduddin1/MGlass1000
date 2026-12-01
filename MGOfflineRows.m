@@ -1,6 +1,7 @@
 #import "MGOfflineRows.h"
 #import "MGSongStore.h"
 #import "MGSongPlayer.h"
+#import "MGMusicViewController.h"
 #import <Network/Network.h>
 #import <objc/runtime.h>
 
@@ -37,12 +38,17 @@ static NSString *MGFold(NSString *text) {
     (void)interaction; (void)location;
     NSArray *songs=MGVisibleSavedSongs(self.superview,self.song,YES);
     if (!songs.count) return nil;
+    __weak typeof(self) weakSelf=self;
     return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
         (void)suggested;
+        UIAction *effects=[UIAction actionWithTitle:@"Audio Effects (EQ, Bass, Speed)" image:[UIImage systemImageNamed:@"slider.horizontal.3"] identifier:nil handler:^(__unused UIAction *action) {
+            typeof(self) owner=weakSelf;
+            if (owner && owner.window && owner.song) MGShowSongEffects(owner.window, owner.song);
+        }];
         UIAction *shuffle=[UIAction actionWithTitle:@"Shuffle saved tracks on screen" image:[UIImage systemImageNamed:@"shuffle"] identifier:nil handler:^(__unused UIAction *action) {
             [MGSongPlayer.shared playSongs:songs shuffled:YES error:NULL];
         }];
-        return [UIMenu menuWithTitle:@"" children:@[shuffle]];
+        return [UIMenu menuWithTitle:@"" children:@[effects, shuffle]];
     }];
 }
 @end

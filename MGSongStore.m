@@ -10,6 +10,7 @@ static NSString *const MGTrackEffectsDefaults = @"com.custom.mangaglass.trackEff
 
 NSString *MGSpotifyTrackKey(id value) {
     if ([value isKindOfClass:NSURL.class]) value=[value absoluteString];
+    else if (![value isKindOfClass:NSString.class] && [value respondsToSelector:@selector(absoluteString)]) value=[value absoluteString];
     if (![value isKindOfClass:NSString.class]) return nil;
     NSString *raw=value, *identifier=nil;
     if ([raw hasPrefix:@"spotify:track:"]) identifier=[raw substringFromIndex:14];

@@ -1,6 +1,7 @@
 #import "MGSettings.h"
 #import "MGGlass.h"
 #import "MGColorPicker.h"
+#import "MGMusicViewController.h"
 #include <math.h>
 
 NSString * const MGSettingsDidChangeNotification = @"com.custom.mangaglass.settingsChanged";
@@ -101,8 +102,10 @@ static NSDictionary *MGChoice(NSString *key, NSString *title, NSArray *values, N
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { (void)tableView; return (NSInteger)_sections[(NSUInteger)section].count; }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section { (void)tableView; return @[@"Spotify and Manga appearance", @"Reading", @"Manga image and memory", @"Bookmarks and dock"][(NSUInteger)section]; }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    (void)tableView; return @[@"Custom colors select the Custom theme. Copy and paste themes as JSON. Native Liquid Glass needs iOS 26; earlier versions use a material fallback. Scrolling rows share the screen's material.",
-      @"EPUBs use their own chapter order. Font settings apply to reflowable books; fixed layouts keep their design.", @"Normal mode keeps full reader quality. Lower memory is optional. Filters apply to the adaptive manga view.", @"The dock adapter preserves Spotify's existing actions. If its tabs cannot be identified, the fallback appears instead. Bookmarks are saved when you choose."][(NSUInteger)section];
+    (void)tableView;
+    NSString *dockFooter = [@"The dock adapter replaces Spotify's original tab bar while preserving its actions. If its tabs cannot be identified, the fallback appears instead. Bookmarks are saved when you choose.\n\n" stringByAppendingString:MGInstalledBuildDisplay()];
+    return @[@"Custom colors select the Custom theme. Copy and paste themes as JSON. Native Liquid Glass needs iOS 26; earlier versions use a material fallback. Scrolling rows share the screen's material.",
+      @"EPUBs use their own chapter order. Font settings apply to reflowable books; fixed layouts keep their design.", @"Normal mode keeps full reader quality. Lower memory is optional. Filters apply to the adaptive manga view.", dockFooter][(NSUInteger)section];
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
     (void)tableView; UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil]; NSDictionary *row = _sections[(NSUInteger)path.section][(NSUInteger)path.row];

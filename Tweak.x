@@ -64,8 +64,8 @@ static void MGStylePill(UIVisualEffectView *surface, CGFloat radius) {
 #endif
 #define MG_STRINGIFY_RAW(x) #x
 #define MG_STRINGIFY(x) MG_STRINGIFY_RAW(x)
-static char MGDockCoordinatorKey, MGHomeFooterKey;
-NSString *MGInstalledBuildDisplay(void) { return @"MangaGlass 3.4.2 · " @MG_STRINGIFY(MG_BUILD_SHA); }
+static char MGDockCoordinatorKey, MGHomeFooterKey, MGConcealedDockKey, MGTrackMenuBarKey;
+NSString *MGInstalledBuildDisplay(void) { return @"MangaGlass 3.4.3 · " @MG_STRINGIFY(MG_BUILD_SHA); }
 
 static void MGPlaceVersionFooter(UIScrollView *scroll) {
     UILabel *label=objc_getAssociatedObject(scroll,&MGHomeFooterKey);
@@ -75,7 +75,7 @@ static void MGPlaceVersionFooter(UIScrollView *scroll) {
 }
 static void MGMountVersionFooter(UIViewController *controller) {
     NSString *name=NSStringFromClass(controller.class).lowercaseString;
-    BOOL home=[name hasPrefix:@"spthome"] || [name containsString:@"home_funkispageimpl"] || [name containsString:@"home_evopageimpl"];
+    BOOL home=[name hasPrefix:@"spthome"] || [name containsString:@"home_funkispageimpl"] || [name containsString:@"home_evopageimpl"] || ([name containsString:@"home"] && [name containsString:@"pageimpl"]);
     if (!home || !controller.isViewLoaded || !controller.view.window) return;
     NSMutableArray<UIView *> *views=[NSMutableArray arrayWithObject:controller.view];
     UIScrollView *best=nil;
@@ -115,7 +115,8 @@ static BOOL MGSpotifyWindow(UIWindow *window) {
 @property (nonatomic, weak) UIView *dock;
 @property (nonatomic, weak) UIView *concealedDock;
 @property (nonatomic) float dockOpacity;
-@property (nonatomic) BOOL dockAccessibilityHidden, dockInteractionEnabled;
+@property (nonatomic) CGFloat dockAlpha;
+@property (nonatomic) BOOL dockHidden, dockAccessibilityHidden, dockInteractionEnabled;
 @property (nonatomic, strong) UIVisualEffectView *cover, *playerSurface, *popup;
 @property (nonatomic, strong) UIControl *menuShield;
 @property (nonatomic, weak) UIButton *menuAnchor;
@@ -164,7 +165,7 @@ static UIView *MGFindDock(UIWindow *window, UIView *concealedDock) {
     NSMutableArray<UIView *> *queue=[window.subviews mutableCopy];
     for (NSUInteger i=0; i<queue.count && i<400; i++) {
         UIView *view=queue[i];
-        if (view.hidden || (view!=concealedDock && view.alpha<.01)) continue;
+        if (view!=concealedDock && (view.hidden || view.alpha<.01)) continue;
         NSString *name=NSStringFromClass(view.class).lowercaseString;
         BOOL candidate=[view isKindOfClass:[UITabBar class]] || [name containsString:@"tabbar"] || [name containsString:@"bottomnavigation"];
         if (candidate) {
@@ -258,7 +259,10 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
 - (void)restoreNativeDock {
     UIView *dock=self.concealedDock;
     if (!dock) return;
-    if (dock.layer.opacity==0) dock.layer.opacity=self.dockOpacity;
+    objc_setAssociatedObject(dock,&MGConcealedDockKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    dock.hidden=self.dockHidden;
+    dock.alpha=self.dockAlpha;
+    dock.layer.opacity=self.dockOpacity;
     dock.accessibilityElementsHidden=self.dockAccessibilityHidden;
     dock.userInteractionEnabled=self.dockInteractionEnabled;
     self.concealedDock=nil;
@@ -266,10 +270,16 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
 - (void)concealNativeDock:(UIView *)dock {
     if (self.concealedDock!=dock) {
         [self restoreNativeDock];
-        self.concealedDock=dock; self.dockOpacity=dock.layer.opacity;
+        self.concealedDock=dock;
+        self.dockHidden=dock.hidden;
+        self.dockAlpha=dock.alpha;
+        self.dockOpacity=dock.layer.opacity;
         self.dockAccessibilityHidden=dock.accessibilityElementsHidden;
         self.dockInteractionEnabled=dock.userInteractionEnabled;
     }
+    objc_setAssociatedObject(dock,&MGConcealedDockKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    dock.hidden=YES;
+    dock.alpha=0;
     dock.layer.opacity=0;
     dock.accessibilityElementsHidden=YES;
     dock.userInteractionEnabled=NO;
@@ -279,13 +289,19 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     if (!entries.count && dock==self.concealedDock) {
         BOOL usable=self.entries.count>0;
         for (MGDockEntry *entry in self.entries)
-            if (!entry.controller && (!entry.control.window || ![entry.control isDescendantOfView:dock])) { usable=NO; break; }
+            if (![entry.role isEqual:@"create"] && !entry.controller && (!entry.control.window || ![entry.control isDescendantOfView:dock])) { usable=NO; break; }
         if (usable) entries=self.entries;
     }
     if (entries.count<2 || entries.count>5) return NO;
     NSUInteger create=[entries indexOfObjectPassingTest:^BOOL(MGDockEntry *entry,NSUInteger index,BOOL *stop) {
         (void)index; (void)stop; return [entry.role isEqual:@"create"];
     }];
+    if (create==NSNotFound && entries.count<=4) {
+        MGDockEntry *menu=[MGDockEntry new];
+        menu.role=@"create"; menu.title=@"M&S";
+        entries=[entries arrayByAddingObject:menu];
+        create=entries.count-1;
+    }
     CGRect safe=self.window.safeAreaLayoutGuide.layoutFrame;
     CGFloat width=MIN(CGRectGetWidth(safe)-28,500), height=56;
     if (create==NSNotFound || width/entries.count<44 || CGRectGetHeight(safe)<height) return NO;
@@ -387,15 +403,21 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
 - (void)openDestination:(UIButton *)choice {
     [self closeMenu];
     if (choice.tag==0) { MGPresentLibrary(self.window); return; }
-    UIViewController *root=self.window.rootViewController;
-    if (!root || root.presentedViewController) return;
+    UIViewController *top=self.window.rootViewController;
+    while (top.presentedViewController && !top.presentedViewController.isBeingDismissed) top=top.presentedViewController;
+    if (!top || top.isBeingDismissed || top.isBeingPresented) return;
     MGMusicViewController *music=[[MGMusicViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     UINavigationController *nav=[[MGNavigationController alloc] initWithRootViewController:music];
     nav.modalPresentationStyle=UIModalPresentationPageSheet;
-    music.navigationItem.leftBarButtonItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closeSongs)];
-    [root presentViewController:nav animated:YES completion:nil];
+    music.navigationItem.leftBarButtonItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closeSongs:)];
+    [top presentViewController:nav animated:YES completion:nil];
 }
-- (void)closeSongs { [self.window.rootViewController dismissViewControllerAnimated:YES completion:nil]; }
+- (void)closeSongs:(UIBarButtonItem *)sender {
+    (void)sender;
+    UIViewController *top=self.window.rootViewController;
+    while (top.presentedViewController) top=top.presentedViewController;
+    [top dismissViewControllerAnimated:YES completion:nil];
+}
 - (UIButton *)playerButton:(NSString *)icon label:(NSString *)label action:(SEL)action {
     UIButton *button=[UIButton buttonWithType:UIButtonTypeSystem];
     [button setImage:[UIImage systemImageNamed:icon] forState:UIControlStateNormal];
@@ -490,11 +512,15 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     if (!window || !window.isKeyWindow || window.windowLevel!=UIWindowLevelNormal || UIApplication.sharedApplication.applicationState!=UIApplicationStateActive) { [self hideCustomDock]; return; }
     if (window.rootViewController.presentedViewController || !MGSpotifyWindow(window)) { [self hideCustomDock]; return; }
     BOOL besideCreate = [[[MGSettings shared] text:@"dockPosition"] isEqualToString:@"besideCreate"];
+    if (!besideCreate) {
+        [self restoreNativeDock];
+        self.dock=nil; self.entries=nil; self.lastActivated=nil;
+    }
     UIView *dock = besideCreate ? MGFindDock(window,self.concealedDock) : nil;
-    if (dock!=self.dock) { [self restoreNativeDock]; self.dock=dock; self.entries=nil; self.lastActivated=nil; }
+    if (dock && dock!=self.dock) { [self restoreNativeDock]; self.dock=dock; self.entries=nil; self.lastActivated=nil; }
     if (dock && [self placeInDock:dock]) return;
     self.cover.hidden=YES; self.playerSurface.hidden=YES;
-    [self restoreNativeDock];
+    if (!besideCreate || !self.concealedDock.window) [self restoreNativeDock];
     if (![[MGSettings shared] flag:@"floatingFallback"] && ![[[MGSettings shared] text:@"dockPosition"] isEqualToString:@"floating"]) {
         self.button.hidden=YES; [self closeMenu]; return;
     }
@@ -528,70 +554,145 @@ static UIWindow *MGTrackWindow(UIView *source) {
     return nil;
 }
 
-typedef struct { NSUInteger group, order; } MGMenuCategory;
+static NSDictionary *MGPendingTrack = nil;
+static __weak UIWindow *MGPendingTrackWindow = nil;
+static CFTimeInterval MGPendingTrackTime = 0;
 
-@interface MGTrackEffectsAction : NSObject
-@property(nonatomic,weak) UIWindow *window;
-@property(nonatomic,copy) NSString *track, *trackName, *artist;
-@end
-
-@implementation MGTrackEffectsAction
-- (NSString *)title { return @"MangaGlass Audio Effects"; }
-- (NSString *)identifier { return @"com.custom.mangaglass.track.effects"; }
-- (NSString *)accessibilityIdentifier { return self.identifier; }
-- (BOOL)isDisabled { return NO; }
-- (BOOL)shouldDismissContextMenuBeforePerformingAction { return YES; }
-- (UIImage *)iconImage { return [UIImage systemImageNamed:@"slider.horizontal.3"]; }
-- (NSInteger)style { return 0; }
-- (MGMenuCategory)category { return (MGMenuCategory){0,0}; }
-- (id)performAction {
-    __weak UIWindow *window=self.window ?: MGTrackWindow(nil);
-    NSString *track=self.track,*name=self.trackName,*artist=self.artist;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.32*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
-        if (window) MGShowPlaylistTrackEffects(window,track,name,artist);
-    });
-    Class task=NSClassFromString(@"SPTask");
-    SEL completed=NSSelectorFromString(@"completedTask:");
-    return [task respondsToSelector:completed] ? ((id(*)(id,SEL,id))objc_msgSend)(task,completed,nil) : nil;
-}
-@end
-
-static NSArray *MGAddTrackEffects(NSArray *items, id identifier, NSString *title, NSArray *artists, UIView *sender, BOOL tasks) {
+static void MGRecordPendingTrackMenu(id identifier, NSString *title, NSArray *artists, UIView *sender) {
     NSString *track=MGSpotifyTrackKey(identifier);
-    if (!track || ![title isKindOfClass:NSString.class] || !title.length || (items && ![items isKindOfClass:NSArray.class])) return items;
-    Protocol *protocol=objc_getProtocol("SPTContextMenuAction");
-    if (!protocol) return items;
-    if (!class_conformsToProtocol(MGTrackEffectsAction.class,protocol)) class_addProtocol(MGTrackEffectsAction.class,protocol);
-    SEL valueSelector=NSSelectorFromString(@"completedValue");
-    for (id existing in items) {
-        id action=tasks && [existing respondsToSelector:valueSelector] ? ((id(*)(id,SEL))objc_msgSend)(existing,valueSelector) : existing;
-        if ([action isKindOfClass:MGTrackEffectsAction.class]) return items;
-    }
+    if (!track || ![title isKindOfClass:NSString.class] || !title.length) return;
     NSMutableArray *names=[NSMutableArray array];
     if ([artists isKindOfClass:NSArray.class]) for (id artist in artists) {
         id name=[artist isKindOfClass:NSString.class] ? artist :
             [artist respondsToSelector:@selector(name)] ? ((id(*)(id,SEL))objc_msgSend)(artist,@selector(name)) : nil;
         if ([name isKindOfClass:NSString.class] && [name length]) [names addObject:name];
     }
-    MGTrackEffectsAction *action=[MGTrackEffectsAction new];
-    action.track=track; action.trackName=title; action.artist=[names componentsJoinedByString:@", "]; action.window=MGTrackWindow(sender);
-    id entry=action;
-    if (tasks) {
-        Class task=NSClassFromString(@"SPTask");
-        SEL completed=NSSelectorFromString(@"completedTask:");
-        if (![task respondsToSelector:completed]) return items;
-        entry=((id(*)(id,SEL,id))objc_msgSend)(task,completed,action);
+    MGPendingTrack=@{@"track":track,@"title":title,@"artist":[names componentsJoinedByString:@", "]};
+    MGPendingTrackWindow=MGTrackWindow(sender);
+    MGPendingTrackTime=CACurrentMediaTime();
+}
+
+static NSString *MGTrackEffectsSummary(NSString *track, NSString *title, NSString *artist) {
+    NSDictionary *saved=MGTrackEffectsFor(track,title,artist);
+    if (!saved) return @"Customize EQ, bass & speed for this song";
+    float rate=[saved[@"rate"] floatValue] ?: 1.0f;
+    float bass=[saved[@"bass"] floatValue];
+    NSArray<NSString *> *eqNames=MGEQNames();
+    NSInteger eqIndex=[saved[@"eq"] integerValue];
+    if (eqIndex<0 || (NSUInteger)eqIndex>=eqNames.count) eqIndex=0;
+    return [NSString stringWithFormat:@"%.2f× · +%.1f dB · %@",rate,bass,eqNames[(NSUInteger)eqIndex]];
+}
+
+@interface MGTrackMenuBar : UIVisualEffectView
+@property(nonatomic,weak) UIViewController *menuController;
+@property(nonatomic,weak) UIWindow *hostWindow;
+@property(nonatomic,copy) NSString *track, *trackName, *artist;
+@end
+
+@implementation MGTrackMenuBar
+- (instancetype)initWithTrack:(NSString *)track title:(NSString *)title artist:(NSString *)artist menu:(UIViewController *)menu window:(UIWindow *)window {
+    if ((self=[super initWithEffect:nil])) {
+        _track=[track copy]; _trackName=[title copy]; _artist=[artist copy];
+        _menuController=menu; _hostWindow=window;
+        MGStylePill(self,20);
+        UIButton *button=[UIButton buttonWithType:UIButtonTypeCustom];
+        button.translatesAutoresizingMaskIntoConstraints=NO;
+        button.accessibilityLabel=@"Audio Effects, EQ, Bass and Speed";
+        [button addTarget:self action:@selector(openEffects) forControlEvents:UIControlEventTouchUpInside];
+        UIImageView *icon=[[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"slider.horizontal.3"]];
+        icon.tintColor=MGAccentColor(); icon.contentMode=UIViewContentModeScaleAspectFit;
+        icon.userInteractionEnabled=NO;
+        [icon.widthAnchor constraintEqualToConstant:24].active=YES;
+        UILabel *heading=[UILabel new];
+        heading.text=@"Audio Effects · EQ, Bass & Speed";
+        heading.font=[UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+        heading.textColor=MGTextColor(); heading.userInteractionEnabled=NO;
+        UILabel *detail=[UILabel new];
+        detail.text=MGTrackEffectsSummary(track,title,artist);
+        detail.font=[UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
+        detail.textColor=[MGTextColor() colorWithAlphaComponent:.72]; detail.userInteractionEnabled=NO;
+        UIStackView *labels=[[UIStackView alloc] initWithArrangedSubviews:@[heading,detail]];
+        labels.axis=UILayoutConstraintAxisVertical; labels.spacing=2; labels.userInteractionEnabled=NO;
+        UIImageView *chevron=[[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right"]];
+        chevron.tintColor=[MGTextColor() colorWithAlphaComponent:.55]; chevron.contentMode=UIViewContentModeScaleAspectFit;
+        chevron.userInteractionEnabled=NO;
+        [chevron.widthAnchor constraintEqualToConstant:12].active=YES;
+        UIStackView *row=[[UIStackView alloc] initWithArrangedSubviews:@[icon,labels,chevron]];
+        row.axis=UILayoutConstraintAxisHorizontal; row.alignment=UIStackViewAlignmentCenter;
+        row.spacing=12; row.userInteractionEnabled=NO; row.translatesAutoresizingMaskIntoConstraints=NO;
+        [button addSubview:row];
+        [self.contentView addSubview:button];
+        [NSLayoutConstraint activateConstraints:@[
+            [button.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor],
+            [button.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor],
+            [button.topAnchor constraintEqualToAnchor:self.contentView.topAnchor],
+            [button.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor],
+            [row.leadingAnchor constraintEqualToAnchor:button.leadingAnchor constant:16],
+            [row.trailingAnchor constraintEqualToAnchor:button.trailingAnchor constant:-14],
+            [row.centerYAnchor constraintEqualToAnchor:button.centerYAnchor]
+        ]];
     }
-    return entry ? [@[entry] arrayByAddingObjectsFromArray:items ?: @[]] : items;
+    return self;
+}
+- (void)openEffects {
+    UIWindow *window=self.hostWindow ?: MGTrackWindow(self);
+    UIViewController *menu=self.menuController;
+    NSString *track=self.track, *name=self.trackName, *artist=self.artist;
+    if (!window) return;
+    if (menu && menu.presentingViewController) {
+        [menu dismissViewControllerAnimated:YES completion:^{
+            MGShowPlaylistTrackEffects(window,track,name,artist);
+        }];
+    } else {
+        MGShowPlaylistTrackEffects(window,track,name,artist);
+    }
+}
+@end
+
+static BOOL MGIsOwnController(UIViewController *controller) {
+    if (!controller) return YES;
+    if ([controller isKindOfClass:UIAlertController.class] || [controller isKindOfClass:UIDocumentPickerViewController.class]) return YES;
+    NSString *name=NSStringFromClass(controller.class);
+    if ([name hasPrefix:@"MG"] || [name hasPrefix:@"Manga"]) return YES;
+    if ([controller isKindOfClass:UINavigationController.class]) {
+        UIViewController *root=((UINavigationController *)controller).viewControllers.firstObject;
+        if (root && MGIsOwnController(root)) return YES;
+    }
+    return NO;
+}
+
+static void MGAttachTrackMenuBar(UIViewController *controller) {
+    if (!MGPendingTrack || (CACurrentMediaTime()-MGPendingTrackTime)>3.0) return;
+    UIViewController *presented=controller;
+    while (presented.parentViewController) presented=presented.parentViewController;
+    if (!presented.presentingViewController || !presented.isViewLoaded || !presented.view.window) return;
+    if (MGIsOwnController(presented) || objc_getAssociatedObject(presented,&MGTrackMenuBarKey)) return;
+    NSDictionary *info=MGPendingTrack;
+    UIWindow *window=MGPendingTrackWindow ?: presented.view.window;
+    MGPendingTrack=nil; MGPendingTrackWindow=nil;
+    MGTrackMenuBar *bar=[[MGTrackMenuBar alloc] initWithTrack:info[@"track"] title:info[@"title"] artist:info[@"artist"] menu:presented window:window];
+    bar.translatesAutoresizingMaskIntoConstraints=NO;
+    [presented.view addSubview:bar];
+    UILayoutGuide *safe=presented.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [bar.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
+        [bar.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
+        [bar.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
+        [bar.heightAnchor constraintEqualToConstant:56]
+    ]];
+    objc_setAssociatedObject(presented,&MGTrackMenuBarKey,bar,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [presented.view bringSubviewToFront:bar];
 }
 
 %group MGTrackMenuFactoryHooks
 %hook SPTContextMenuPresenterFactoryImplementation
 - (id)contextMenuPresenterForTrackWithTrackURI:(id)uri trackName:(NSString *)title trackMetadata:(id)metadata playable:(BOOL)playable imageURL:(id)image artists:(NSArray *)artists albumName:(id)album albumURI:(id)albumURI viewURI:(id)viewURI contextSourceURI:(id)source metadataTitle:(id)subtitle logContext:(id)log senderView:(UIView *)sender options:(id)options actions:(NSArray *)actions {
-    return %orig(uri,title,metadata,playable,image,artists,album,albumURI,viewURI,source,subtitle,log,sender,options,MGAddTrackEffects(actions,uri,title,artists,sender,NO));
+    MGRecordPendingTrackMenu(uri,title,artists,sender);
+    return %orig;
 }
 - (id)contextMenuPresenterForTrackWithTrackURL:(id)url trackName:(NSString *)title trackMetadata:(id)metadata playable:(BOOL)playable imageURL:(id)image artists:(NSArray *)artists albumName:(id)album albumURL:(id)albumURL viewURL:(id)viewURL contextSourceURL:(id)source formatListType:(id)format metadataTitle:(id)subtitle logContextIphone:(id)phone logContextIpad:(id)pad senderView:(UIView *)sender options:(id)options extraTasks:(NSArray *)tasks {
-    return %orig(url,title,metadata,playable,image,artists,album,albumURL,viewURL,source,format,subtitle,phone,pad,sender,options,MGAddTrackEffects(tasks,url,title,artists,sender,YES));
+    MGRecordPendingTrackMenu(url,title,artists,sender);
+    return %orig;
 }
 %end
 %end
@@ -599,14 +700,30 @@ static NSArray *MGAddTrackEffects(NSArray *items, id identifier, NSString *title
 %group MGSwiftTrackMenuFactoryHooks
 %hook MGSwiftTrackMenuFactory
 - (id)contextMenuPresenterForTrackWithTrackURI:(id)uri trackName:(NSString *)title trackMetadata:(id)metadata playable:(BOOL)playable imageURL:(id)image artists:(NSArray *)artists albumName:(id)album albumURI:(id)albumURI viewURI:(id)viewURI contextSourceURI:(id)source metadataTitle:(id)subtitle logContext:(id)log senderView:(UIView *)sender options:(id)options actions:(NSArray *)actions {
-    return %orig(uri,title,metadata,playable,image,artists,album,albumURI,viewURI,source,subtitle,log,sender,options,MGAddTrackEffects(actions,uri,title,artists,sender,NO));
+    MGRecordPendingTrackMenu(uri,title,artists,sender);
+    return %orig;
 }
 %end
 %end
 
 %group MGSpotifyDockHooks
 %hook MGSpotifyTabBarView
-- (void)layoutSubviews { %orig; MGRefreshDock(((UIView *)self).window); }
+- (void)setHidden:(BOOL)hidden {
+    if (objc_getAssociatedObject(self,&MGConcealedDockKey)) { %orig(YES); return; }
+    %orig(hidden);
+}
+- (void)setAlpha:(CGFloat)alpha {
+    if (objc_getAssociatedObject(self,&MGConcealedDockKey)) { %orig(0); return; }
+    %orig(alpha);
+}
+- (void)layoutSubviews {
+    %orig;
+    if (objc_getAssociatedObject(self,&MGConcealedDockKey)) {
+        UIView *view=(UIView *)self;
+        view.layer.opacity=0; view.userInteractionEnabled=NO;
+    }
+    MGRefreshDock(((UIView *)self).window);
+}
 %end
 %end
 
@@ -628,7 +745,13 @@ static NSArray *MGAddTrackEffects(NSArray *items, id identifier, NSString *title
     %orig;
     MGStyleHostController(self);
     MGMountVersionFooter(self);
+    MGAttachTrackMenuBar(self);
     MGRefreshDock(self.view.window);
+}
+- (void)viewDidLayoutSubviews {
+    %orig;
+    UIView *bar=objc_getAssociatedObject(self,&MGTrackMenuBarKey);
+    if (bar && bar.superview==self.view) [self.view bringSubviewToFront:bar];
 }
 %end
 %hook UIScrollView
@@ -641,8 +764,19 @@ static NSArray *MGAddTrackEffects(NSArray *items, id identifier, NSString *title
 }
 %end
 %hook UITabBar
+- (void)setHidden:(BOOL)hidden {
+    if (objc_getAssociatedObject(self,&MGConcealedDockKey)) { %orig(YES); return; }
+    %orig(hidden);
+}
+- (void)setAlpha:(CGFloat)alpha {
+    if (objc_getAssociatedObject(self,&MGConcealedDockKey)) { %orig(0); return; }
+    %orig(alpha);
+}
 - (void)layoutSubviews {
     %orig;
+    if (objc_getAssociatedObject(self,&MGConcealedDockKey)) {
+        self.layer.opacity=0; self.userInteractionEnabled=NO;
+    }
     MGRefreshDock(self.window);
 }
 - (void)didMoveToWindow {
