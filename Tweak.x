@@ -83,6 +83,41 @@
 }
 @end
 
+@interface MGDockHostView : UIView
+@end
+@implementation MGDockHostView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit=[super hitTest:point withEvent:event];
+    return hit==self ? nil : hit;
+}
+@end
+
+@interface MGSystemTabBar : UITabBar
+@property (nonatomic) CGFloat platterSideMargin;
+@end
+@implementation MGSystemTabBar
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    CGFloat m=self.platterSideMargin;
+    if (m>0 && (point.x<m || point.x>CGRectGetWidth(self.bounds)-m)) return nil;
+    return [super hitTest:point withEvent:event];
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    NSMutableArray<UIView *> *q=[self.subviews mutableCopy];
+    for (NSUInteger i=0; i<q.count && i<64; i++) {
+        UIView *v=q[i];
+        if ([v isKindOfClass:UILabel.class]) {
+            UILabel *lbl=(UILabel *)v;
+            if (!lbl.adjustsFontSizeToFitWidth) {
+                lbl.adjustsFontSizeToFitWidth=YES;
+                lbl.minimumScaleFactor=0.78;
+            }
+        }
+        if (q.count<64) [q addObjectsFromArray:v.subviews];
+    }
+}
+@end
+
 @interface MGDockContainerView : UIVisualEffectView
 @end
 @implementation MGDockContainerView
@@ -108,7 +143,7 @@
 #define MG_STRINGIFY_RAW(x) #x
 #define MG_STRINGIFY(x) MG_STRINGIFY_RAW(x)
 static char MGDockCoordinatorKey, MGHomeFooterKey, MGConcealedDockKey, MGTrackMenuBarKey;
-NSString *MGInstalledBuildDisplay(void) { return @"MangaGlass 3.8.0 · " @MG_STRINGIFY(MG_BUILD_SHA); }
+NSString *MGInstalledBuildDisplay(void) { return @"MangaGlass 3.9.0 · " @MG_STRINGIFY(MG_BUILD_SHA); }
 
 static void MGPlaceVersionFooter(UIScrollView *scroll) {
     UILabel *label=objc_getAssociatedObject(scroll,&MGHomeFooterKey);
@@ -154,7 +189,7 @@ static BOOL MGSpotifyWindow(UIWindow *window) {
     }
     return NO;
 }
-@interface MGDockCoordinator : NSObject
+@interface MGDockCoordinator : NSObject <UITabBarDelegate>
 @property (nonatomic, weak) UIWindow *window;
 @property (nonatomic, weak) UIView *dock;
 @property (nonatomic, weak) UIView *concealedDock;
@@ -162,6 +197,9 @@ static BOOL MGSpotifyWindow(UIWindow *window) {
 @property (nonatomic) float dockOpacity;
 @property (nonatomic) CGFloat dockAlpha;
 @property (nonatomic) BOOL dockHidden, dockAccessibilityHidden, dockInteractionEnabled;
+@property (nonatomic, strong) MGDockHostView *dockHost;
+@property (nonatomic, strong) MGSystemTabBar *mainTabBar, *searchTabBar;
+@property (nonatomic) BOOL nativeBarMode, nativeBarNeedsRebuild, nativeBarRevealedInactive;
 @property (nonatomic, strong) MGDockContainerView *dockContainer;
 @property (nonatomic, strong) UIVisualEffectView *cover, *searchSurface, *playerSurface, *popup;
 @property (nonatomic, strong) UIView *lensView;
@@ -175,6 +213,7 @@ static BOOL MGSpotifyWindow(UIWindow *window) {
 @property (nonatomic, strong) UIView *searchHighlight;
 @property (nonatomic, strong) UIControl *menuShield;
 @property (nonatomic, weak) UIButton *menuAnchor;
+@property (nonatomic) CGRect menuAnchorRect;
 @property (nonatomic, strong) UIStackView *tabs;
 @property (nonatomic, copy) NSArray<MGDockButton *> *tabButtons;
 @property (nonatomic, copy) NSArray<MGDockEntry *> *entries;
@@ -215,6 +254,14 @@ static NSString *MGDockRole(NSString *label) {
     return nil;
 }
 static NSString *MGDockTitle(NSString *role) { return @{@"home":@"Home",@"search":@"Search",@"library":@"Library",@"create":@"M&S"}[role]; }
+static UIImage *MGDockIconForRoleState(NSString *role, BOOL selected) {
+    NSString *name=@"circle.fill";
+    if ([role isEqualToString:@"home"]) name=selected ? @"house.fill" : @"house";
+    else if ([role isEqualToString:@"library"]) name=selected ? @"books.vertical.fill" : @"books.vertical";
+    else if ([role isEqualToString:@"create"]) name=selected ? @"square.grid.2x2.fill" : @"square.grid.2x2";
+    else if ([role isEqualToString:@"search"]) name=@"magnifyingglass";
+    return [[UIImage systemImageNamed:name] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
 static UIImage *MGDockIconForRole(NSString *role) {
     UIImageSymbolConfiguration *cfg=[UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightSemibold];
     NSString *name=@"circle.fill";
@@ -317,12 +364,17 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
         [self hideCustomDock];
         return;
     }
+    if ([notification.name isEqual:UIApplicationDidBecomeActiveNotification] && self.nativeBarRevealedInactive) {
+        self.nativeBarRevealedInactive=NO;
+        self.nativeBarNeedsRebuild=YES;
+    }
     if (MGIsAppearancePreference(notification.userInfo[@"key"]) ||
         [notification.name isEqual:UIAccessibilityReduceTransparencyStatusDidChangeNotification] ||
         [notification.name isEqual:NSProcessInfoPowerStateDidChangeNotification]) {
         self.appearanceDirty=YES;
+        self.nativeBarNeedsRebuild=YES;
         self.styledHeight=0;
-        if (self.playerSurface) MGStyleGlassSurface(self.playerSurface,CGRectGetHeight(self.playerSurface.bounds)/2 ?: 31,YES,YES);
+        if (self.playerSurface) MGStyleGlassSurface(self.playerSurface,CGRectGetHeight(self.playerSurface.bounds)/2 ?: 29,YES,YES);
         if (self.popup) MGStyleGlassSurface(self.popup,22,NO,NO);
         [self.playerArtwork refreshColors];
     }
@@ -609,6 +661,33 @@ static BOOL MGContainsControl(UIView *root) {
         self.searchSurface.transform=CGAffineTransformIdentity;
     } completion:nil];
 }
+static BOOL MGDockIsLight(void) {
+    CGFloat r=0,g=0,b=0;
+    [MGBackgroundColor() getRed:&r green:&g blue:&b alpha:NULL];
+    return r*.2126+g*.7152+b*.0722>.55;
+}
+- (void)tabBar:(UITabBar *)tabBar didSelectItem:(UITabBarItem *)item {
+    NSInteger idx=item.tag;
+    if (idx<0 || (NSUInteger)idx>=self.entries.count) return;
+    MGDockEntry *entry=self.entries[(NSUInteger)idx];
+    if ([entry.role isEqual:@"create"]) {
+        if (self.menuShield) { [self closeMenuAnimated]; return; }
+        // Anchor popup cleanly above the M&S slot on mainTabBar.
+        NSUInteger count=MAX(1,self.mainTabBar.items.count);
+        NSUInteger pos=[self.mainTabBar.items indexOfObject:item];
+        if (pos==NSNotFound) pos=count-1;
+        CGFloat platterX=21.0, platterW=MAX(60,CGRectGetWidth(self.mainTabBar.bounds)-42.0);
+        CGFloat slotW=platterW/(CGFloat)count;
+        CGRect slotInBar=CGRectMake(platterX+slotW*(CGFloat)pos,0,slotW,62);
+        CGRect slotInWin=[self.mainTabBar convertRect:slotInBar toView:self.window];
+        [self openMenuFromRect:slotInWin anchorButton:nil];
+        return;
+    }
+    if (self.menuShield) [self closeMenuAnimated];
+    if (tabBar==self.mainTabBar) self.searchTabBar.selectedItem=nil;
+    else if (tabBar==self.searchTabBar) self.mainTabBar.selectedItem=nil;
+    [self activateEntryAtIndex:(NSUInteger)idx];
+}
 - (BOOL)placeInDock:(UIView *)dock {
     NSArray<MGDockEntry *> *entries=MGDockEntries(dock,self.window);
     if (!entries.count && dock==self.concealedDock) {
@@ -632,9 +711,126 @@ static BOOL MGContainsControl(UIView *root) {
     }];
     BOOL hasSearch=(searchIdx!=NSNotFound && entries.count>=3);
     NSUInteger pillCount=hasSearch ? entries.count-1 : entries.count;
-
     CGRect winBounds=self.window.bounds;
     UIEdgeInsets insets=self.window.safeAreaInsets;
+    if (create==NSNotFound || pillCount==0 || CGRectGetHeight(winBounds)<100) return NO;
+
+    BOOL entriesChanged=![self matchesEntries:entries];
+    if (entriesChanged) {
+        [self closeMenu];
+        self.entries=entries;
+        self.searchEntryIndex=hasSearch ? searchIdx : NSNotFound;
+        self.lensPositioned=NO;
+        self.nativeBarNeedsRebuild=YES;
+    }
+
+    // Native iOS 26 Apple Music Liquid Glass UITabBar (main pill + separate circular Search UITabBar).
+    if (MGUseNativeLiquidGlass()) {
+        self.nativeBarMode=YES;
+        if (!self.dockHost) {
+            self.dockHost=[[MGDockHostView alloc] initWithFrame:CGRectZero];
+            self.dockHost.accessibilityIdentifier=@"mg.dockHost";
+            self.dockHost.backgroundColor=UIColor.clearColor;
+            self.dockHost.clipsToBounds=NO;
+            [self.window addSubview:self.dockHost];
+        }
+        if (!self.mainTabBar) {
+            self.mainTabBar=[[MGSystemTabBar alloc] initWithFrame:CGRectZero];
+            self.mainTabBar.accessibilityIdentifier=@"mg.systemTabBar";
+            self.mainTabBar.delegate=self;
+            [self.dockHost addSubview:self.mainTabBar];
+        }
+        if (!self.searchTabBar) {
+            self.searchTabBar=[[MGSystemTabBar alloc] initWithFrame:CGRectZero];
+            self.searchTabBar.accessibilityIdentifier=@"mg.searchTabBar";
+            self.searchTabBar.delegate=self;
+            [self.dockHost addSubview:self.searchTabBar];
+        }
+
+        CGFloat winW=CGRectGetWidth(winBounds), winH=CGRectGetHeight(winBounds);
+        CGFloat fitH=[self.mainTabBar sizeThatFits:CGSizeMake(winW,49)].height;
+        CGFloat hostH=(fitH>=62 && fitH<=120) ? fitH : MAX(83,62+insets.bottom);
+        CGFloat hostY=winH-hostH;
+        CGRect hostFrame=CGRectMake(0,hostY,winW,hostH);
+        BOOL sizeChanged=fabs(CGRectGetWidth(self.dockHost.bounds)-winW)>0.5 || fabs(CGRectGetHeight(self.dockHost.bounds)-hostH)>0.5;
+        if (!CGRectEqualToRect(self.dockHost.frame,hostFrame)) self.dockHost.frame=hostFrame;
+
+        static const CGFloat kPlatterInset=21.0, kCircleW=62.0, kPlatterGap=12.0;
+        if (hasSearch) {
+            CGFloat searchW=kCircleW+2*kPlatterInset;
+            CGFloat mainW=MAX(140,winW-searchW+2*kPlatterInset-kPlatterGap);
+            CGRect mainF=CGRectMake(0,0,mainW,hostH);
+            CGRect searchF=CGRectMake(winW-searchW,0,searchW,hostH);
+            if (!CGRectEqualToRect(self.mainTabBar.frame,mainF)) self.mainTabBar.frame=mainF;
+            if (!CGRectEqualToRect(self.searchTabBar.frame,searchF)) self.searchTabBar.frame=searchF;
+            self.mainTabBar.platterSideMargin=16.0;
+            self.searchTabBar.platterSideMargin=16.0;
+            self.searchTabBar.hidden=NO;
+        } else {
+            CGRect mainF=CGRectMake(0,0,winW,hostH);
+            if (!CGRectEqualToRect(self.mainTabBar.frame,mainF)) self.mainTabBar.frame=mainF;
+            self.mainTabBar.platterSideMargin=0;
+            self.searchTabBar.hidden=YES;
+        }
+
+        UIUserInterfaceStyle uiStyle=MGDockIsLight() ? UIUserInterfaceStyleLight : UIUserInterfaceStyleDark;
+        UIColor *accent=MGAccentColor();
+        self.mainTabBar.overrideUserInterfaceStyle=uiStyle;
+        self.mainTabBar.tintColor=accent;
+        self.searchTabBar.overrideUserInterfaceStyle=uiStyle;
+        self.searchTabBar.tintColor=accent;
+
+        [self.dockHost layoutIfNeeded];
+        if (entriesChanged || self.nativeBarNeedsRebuild || sizeChanged || !self.mainTabBar.items.count) {
+            NSMutableArray<UITabBarItem *> *mainItems=[NSMutableArray array];
+            for (NSUInteger i=0; i<entries.count; i++) {
+                if (hasSearch && i==searchIdx) continue;
+                NSString *role=entries[i].role;
+                NSString *title=(i==create) ? @"M&S" : entries[i].title;
+                UITabBarItem *item=[[UITabBarItem alloc] initWithTitle:title image:MGDockIconForRoleState(role,NO) selectedImage:MGDockIconForRoleState(role,YES)];
+                item.tag=(NSInteger)i;
+                item.accessibilityLabel=title;
+                if (i==create) item.accessibilityHint=@"Opens Manga and My Songs";
+                [mainItems addObject:item];
+            }
+            [self.mainTabBar setItems:mainItems animated:NO];
+            if (hasSearch) {
+                UITabBarItem *sItem=[[UITabBarItem alloc] initWithTitle:nil image:MGDockIconForRoleState(@"search",NO) selectedImage:MGDockIconForRoleState(@"search",YES)];
+                sItem.tag=(NSInteger)searchIdx;
+                sItem.accessibilityLabel=@"Search";
+                [self.searchTabBar setItems:@[sItem] animated:NO];
+            } else {
+                [self.searchTabBar setItems:@[] animated:NO];
+            }
+            self.nativeBarNeedsRebuild=NO;
+            self.appearanceDirty=NO;
+        }
+        if (self.window.windowScene.activationState!=UISceneActivationStateForegroundActive) {
+            self.nativeBarRevealedInactive=YES;
+        }
+
+        [self concealNativeDock:dock];
+        self.dockContainer.hidden=YES;
+        self.cover.hidden=YES;
+        self.searchSurface.hidden=YES;
+        self.dockHost.hidden=NO;
+        self.button.hidden=YES;
+        [self syncSelection];
+        [self.window bringSubviewToFront:self.dockHost];
+        MGSetDockDiagnostics(@"Native UITabBar");
+
+        CGFloat topY=hostY;
+        CGFloat playerWidth=MAX(200,winW-kPlatterInset*2);
+        UIView *spotifyMini=MGSpotifyMiniPlayerView(self.window,topY);
+        if (spotifyMini) MGStyleSpotifyMiniPlayer(spotifyMini);
+        [self updatePlayerAbove:topY originX:kPlatterInset width:playerWidth];
+        [self placeMenu];
+        return YES;
+    }
+
+    // Fallback dock for Low Power Mode, Reduce Transparency, Glass OFF, or iOS < 26.
+    self.nativeBarMode=NO;
+    self.dockHost.hidden=YES;
     CGFloat sideMargin=16, gap=10, height=62;
     CGFloat bottomMargin=insets.bottom>0 ? MAX(10,insets.bottom*0.5) : 10;
     CGFloat bottomY=CGRectGetHeight(winBounds)-bottomMargin;
@@ -648,7 +844,7 @@ static BOOL MGContainsControl(UIView *root) {
     CGFloat totalWidth=MIN(CGRectGetWidth(winBounds)-sideMargin*2,520);
     CGFloat originX=(CGRectGetWidth(winBounds)-totalWidth)/2;
     CGFloat pillWidth=hasSearch ? (totalWidth-height-gap) : totalWidth;
-    if (create==NSNotFound || pillCount==0 || pillWidth/pillCount<44 || CGRectGetHeight(winBounds)<height+40) return NO;
+    if (pillWidth/pillCount<44) return NO;
 
     if (!self.dockContainer) {
         self.dockContainer=[[MGDockContainerView alloc] initWithEffect:nil];
@@ -659,7 +855,7 @@ static BOOL MGContainsControl(UIView *root) {
         [self.window addSubview:self.dockContainer];
     }
     if (!self.cover) {
-        self.cover=[[UIVisualEffectView alloc] initWithEffect:nil];
+        self.cover=MGCreateGlassView(height/2,YES,YES);
         self.cover.accessibilityIdentifier=@"mg.dockPill";
         self.tabs=[[UIStackView alloc] initWithFrame:CGRectZero];
         self.tabs.distribution=UIStackViewDistributionFillEqually;
@@ -672,7 +868,7 @@ static BOOL MGContainsControl(UIView *root) {
         [self.dockContainer.contentView addSubview:self.cover];
     }
     if (!self.searchSurface) {
-        self.searchSurface=[[UIVisualEffectView alloc] initWithEffect:nil];
+        self.searchSurface=MGCreateGlassView(height/2,YES,YES);
         self.searchSurface.accessibilityIdentifier=@"mg.searchPill";
         self.searchHighlight=[UIView new];
         self.searchHighlight.userInteractionEnabled=NO;
@@ -688,11 +884,7 @@ static BOOL MGContainsControl(UIView *root) {
         [self.dockContainer.contentView addSubview:self.searchSurface];
     }
 
-    if (![self matchesEntries:entries]) {
-        [self closeMenu];
-        self.entries=entries;
-        self.searchEntryIndex=hasSearch ? searchIdx : NSNotFound;
-        self.lensPositioned=NO;
+    if (entriesChanged || !self.tabButtons.count) {
         for (UIView *view in self.tabs.arrangedSubviews) [view removeFromSuperview];
         NSMutableArray<MGDockButton *> *buttons=[NSMutableArray array];
         for (NSUInteger i=0;i<entries.count;i++) {
@@ -719,9 +911,7 @@ static BOOL MGContainsControl(UIView *root) {
         self.searchButton.frame=self.searchSurface.bounds;
     }
     if (self.appearanceDirty || fabs(self.styledHeight-height)>0.5 || !self.lensView) {
-        // Group dock pill + Search button in one UIGlassContainerEffect GPU sampling pass
-        // with spacing (4pt) < gap (10pt) so they stay crisply separated.
-        self.dockContainer.effect=MGGlassContainerEffect(4.0);
+        self.dockContainer.effect=nil;
         self.dockContainer.backgroundColor=UIColor.clearColor;
         self.dockContainer.contentView.backgroundColor=UIColor.clearColor;
         self.dockContainer.clipsToBounds=NO;
@@ -738,6 +928,7 @@ static BOOL MGContainsControl(UIView *root) {
     self.button.hidden=YES;
     [self syncSelection];
     [self.window bringSubviewToFront:self.dockContainer];
+    MGSetDockDiagnostics(@"Fallback");
     UIView *spotifyMini=MGSpotifyMiniPlayerView(self.window,topY);
     if (spotifyMini) MGStyleSpotifyMiniPlayer(spotifyMini);
     [self updatePlayerAbove:topY originX:originX width:totalWidth];
@@ -746,7 +937,7 @@ static BOOL MGContainsControl(UIView *root) {
 }
 - (void)closeMenu {
     [self.menuShield removeFromSuperview]; self.menuShield=nil;
-    self.popup=nil; self.menuAnchor=nil;
+    self.popup=nil; self.menuAnchor=nil; self.menuAnchorRect=CGRectZero;
     [self syncSelection];
 }
 - (void)closeMenuAnimated {
@@ -757,7 +948,7 @@ static BOOL MGContainsControl(UIView *root) {
         [self closeMenu];
         return;
     }
-    self.menuShield=nil; self.popup=nil; self.menuAnchor=nil;
+    self.menuShield=nil; self.popup=nil; self.menuAnchor=nil; self.menuAnchorRect=CGRectZero;
     [self syncSelection];
     [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
         popup.alpha=0;
@@ -767,10 +958,16 @@ static BOOL MGContainsControl(UIView *root) {
     }];
 }
 - (void)placeMenu {
-    UIButton *anchor=self.menuAnchor;
-    if (!self.menuShield || !anchor.window) return;
+    if (!self.menuShield) return;
+    CGRect tab=CGRectZero;
+    if (self.menuAnchor && self.menuAnchor.window) {
+        tab=[self.menuAnchor convertRect:self.menuAnchor.bounds toView:self.window];
+    } else if (!CGRectIsEmpty(self.menuAnchorRect)) {
+        tab=self.menuAnchorRect;
+    } else {
+        return;
+    }
     CGRect safe=self.window.safeAreaLayoutGuide.layoutFrame;
-    CGRect tab=[anchor convertRect:anchor.bounds toView:self.window];
     CGFloat width=MIN(230,CGRectGetWidth(safe)-24), height=132;
     CGFloat x=MIN(CGRectGetMaxX(safe)-width-12,MAX(CGRectGetMinX(safe)+12,CGRectGetMidX(tab)-width/2));
     CGFloat y=MAX(CGRectGetMinY(safe)+8,CGRectGetMinY(tab)-height-10);
@@ -783,13 +980,18 @@ static BOOL MGContainsControl(UIView *root) {
 }
 - (void)openMenu:(UIButton *)anchor {
     if (self.menuShield) { [self closeMenuAnimated]; return; }
+    CGRect rect=anchor.window ? [anchor convertRect:anchor.bounds toView:self.window] : CGRectZero;
+    [self openMenuFromRect:rect anchorButton:anchor];
+}
+- (void)openMenuFromRect:(CGRect)anchorRect anchorButton:(UIButton *)anchor {
+    if (self.menuShield) { [self closeMenuAnimated]; return; }
     self.menuAnchor=anchor;
+    self.menuAnchorRect=anchorRect;
     self.menuShield=[[UIControl alloc] initWithFrame:self.window.bounds];
     self.menuShield.accessibilityIdentifier=@"mg.menuShield";
     self.menuShield.accessibilityViewIsModal=YES;
     [self.menuShield addTarget:self action:@selector(closeMenuAnimated) forControlEvents:UIControlEventTouchUpInside];
-    self.popup=[[UIVisualEffectView alloc] initWithEffect:nil];
-    MGStyleGlassSurface(self.popup,22,NO,NO);
+    self.popup=MGCreateGlassView(22,NO,NO);
     UIStackView *choices=[UIStackView new]; choices.axis=UILayoutConstraintAxisVertical;
     choices.distribution=UIStackViewDistributionFillEqually;
     for (NSUInteger i=0;i<2;i++) {
@@ -890,11 +1092,10 @@ static BOOL MGContainsControl(UIView *root) {
     NSDictionary *song=MGSongPlayer.shared.currentSong;
     self.playerSurface.hidden=!song;
     if (!song) { [self syncProgressTimer]; return; }
-    CGFloat height=62;
+    CGFloat height=58;
     if (!self.playerSurface) {
-        self.playerSurface=[[UIVisualEffectView alloc] initWithEffect:nil];
+        self.playerSurface=MGCreateGlassView(height/2,YES,YES);
         self.playerSurface.accessibilityIdentifier=@"mg.miniPlayer";
-        MGStyleGlassSurface(self.playerSurface,height/2,YES,YES);
 
         self.playerTapArea=[UIControl new];
         self.playerTapArea.accessibilityLabel=@"Open playback scrubber and audio effects";
@@ -938,7 +1139,7 @@ static BOOL MGContainsControl(UIView *root) {
     self.trackName.textColor=MGTextColor();
     NSString *artist=song[@"artist"];
     self.artistName.text=artist.length ? artist : @"My Songs · tap for controls";
-    self.artistName.textColor=[MGTextColor() colorWithAlphaComponent:0.62];
+    self.artistName.textColor=[MGTextColor() colorWithAlphaComponent:0.65];
     BOOL playing=MGSongPlayer.shared.playing;
     UIImageSymbolConfiguration *pcfg=[UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightBold];
     [self.pauseButton setImage:[UIImage systemImageNamed:playing ? @"pause.fill" : @"play.fill" withConfiguration:pcfg] forState:UIControlStateNormal];
@@ -959,11 +1160,11 @@ static BOOL MGContainsControl(UIView *root) {
     self.pauseButton.frame=CGRectMake(CGRectGetMinX(self.nextButton.frame)-btnW,0,btnW,height-4);
     CGFloat tapW=MAX(0,CGRectGetMinX(self.pauseButton.frame));
     self.playerTapArea.frame=CGRectMake(0,0,tapW,height-4);
-    self.playerArtwork.frame=CGRectMake(10,(height-46)/2,44,44);
-    CGFloat textX=CGRectGetMaxX(self.playerArtwork.frame)+12;
+    self.playerArtwork.frame=CGRectMake(10,(height-42)/2,40,40);
+    CGFloat textX=CGRectGetMaxX(self.playerArtwork.frame)+11;
     CGFloat textW=MAX(0,tapW-textX-8);
-    self.trackName.frame=CGRectMake(textX,11,textW,19);
-    self.artistName.frame=CGRectMake(textX,31,textW,17);
+    self.trackName.frame=CGRectMake(textX,10,textW,19);
+    self.artistName.frame=CGRectMake(textX,29,textW,16);
     self.playerProgressTrack.frame=CGRectMake(24,height-5,MAX(0,width-48),2.5);
     self.playerProgressTrack.backgroundColor=[MGTextColor() colorWithAlphaComponent:0.16];
     [self updateMiniProgress];
@@ -987,6 +1188,32 @@ static BOOL MGContainsControl(UIView *root) {
         if (entry.control && entry.control==self.lastActivated) selected=(NSInteger)i;
     }
     if (selected<0) selected=0;
+
+    if (self.nativeBarMode && self.mainTabBar) {
+        if (self.menuShield) {
+            UITabBarItem *menuItem=nil;
+            for (UITabBarItem *it in self.mainTabBar.items) {
+                NSUInteger idx=(NSUInteger)it.tag;
+                if (idx<self.entries.count && [self.entries[idx].role isEqual:@"create"]) { menuItem=it; break; }
+            }
+            if (menuItem && self.mainTabBar.selectedItem!=menuItem) self.mainTabBar.selectedItem=menuItem;
+            self.searchTabBar.selectedItem=nil;
+        } else if (self.searchEntryIndex!=NSNotFound && (NSInteger)self.searchEntryIndex==selected) {
+            self.mainTabBar.selectedItem=nil;
+            UITabBarItem *sItem=self.searchTabBar.items.firstObject;
+            if (sItem && self.searchTabBar.selectedItem!=sItem) self.searchTabBar.selectedItem=sItem;
+        } else {
+            self.searchTabBar.selectedItem=nil;
+            UITabBarItem *match=nil;
+            for (UITabBarItem *it in self.mainTabBar.items) {
+                if (it.tag==selected) { match=it; break; }
+            }
+            if (!match) match=self.mainTabBar.items.firstObject;
+            if (match && self.mainTabBar.selectedItem!=match) self.mainTabBar.selectedItem=match;
+        }
+        return;
+    }
+
     UIColor *activeHighlight=[MGTextColor() colorWithAlphaComponent:.16];
     MGDockButton *activeButton=nil;
     for (MGDockButton *button in self.tabButtons) {
@@ -1024,9 +1251,9 @@ static BOOL MGContainsControl(UIView *root) {
         self.searchButton.accessibilityTraits=UIAccessibilityTraitButton | (searchActive ? UIAccessibilityTraitSelected : UIAccessibilityTraitNone);
     }
 }
-- (void)activateTab:(UIButton *)button {
-    if (button.tag<0 || (NSUInteger)button.tag>=self.entries.count) return;
-    MGDockEntry *entry=self.entries[(NSUInteger)button.tag];
+- (void)activateEntryAtIndex:(NSUInteger)index {
+    if (index>=self.entries.count) return;
+    MGDockEntry *entry=self.entries[index];
     if (entry.controller) {
         UITabBarController *controller=entry.controller;
         if (entry.originalIndex>=controller.viewControllers.count || entry.originalIndex>=controller.tabBar.items.count || controller.tabBar.items[entry.originalIndex]!=entry.originalItem) { [self schedule]; return; }
@@ -1043,8 +1270,12 @@ static BOOL MGContainsControl(UIView *root) {
     }
     [self syncSelection]; [self schedule];
 }
+- (void)activateTab:(UIButton *)button {
+    if (button.tag<0 || (NSUInteger)button.tag>=self.entries.count) return;
+    [self activateEntryAtIndex:(NSUInteger)button.tag];
+}
 - (void)hideCustomDock {
-    self.dockContainer.hidden=YES; self.cover.hidden=YES; self.searchSurface.hidden=YES; self.playerSurface.hidden=YES; self.button.hidden=YES;
+    self.dockHost.hidden=YES; self.dockContainer.hidden=YES; self.cover.hidden=YES; self.searchSurface.hidden=YES; self.playerSurface.hidden=YES; self.button.hidden=YES;
     [self syncProgressTimer];
     [self closeMenu];
 }
@@ -1061,7 +1292,7 @@ static BOOL MGContainsControl(UIView *root) {
     UIView *dock = besideCreate ? MGFindDock(window,self.concealedDock) : nil;
     if (dock && dock!=self.dock) { [self restoreNativeDock]; self.dock=dock; self.entries=nil; self.lastActivated=nil; }
     if (dock && [self placeInDock:dock]) return;
-    self.dockContainer.hidden=YES; self.cover.hidden=YES; self.searchSurface.hidden=YES; self.playerSurface.hidden=YES;
+    self.dockHost.hidden=YES; self.dockContainer.hidden=YES; self.cover.hidden=YES; self.searchSurface.hidden=YES; self.playerSurface.hidden=YES;
     if (!besideCreate || !self.concealedDock.window) [self restoreNativeDock];
     if (![[MGSettings shared] flag:@"floatingFallback"] && ![[[MGSettings shared] text:@"dockPosition"] isEqualToString:@"floating"]) {
         self.button.hidden=YES; [self closeMenu]; return;
@@ -1144,7 +1375,7 @@ static NSString *MGTrackEffectsSummary(NSString *track, NSString *title, NSStrin
 
 @implementation MGTrackMenuBar
 - (instancetype)initWithTrack:(NSString *)track title:(NSString *)title artist:(NSString *)artist menu:(UIViewController *)menu window:(UIWindow *)window {
-    if ((self=[super initWithEffect:nil])) {
+    if ((self=[super initWithEffect:MGUseNativeLiquidGlass() ? MGGlassEffectInteractive(YES) : nil])) {
         _track=[track copy]; _trackName=[title copy]; _artist=[artist copy];
         _menuController=menu; _hostWindow=window;
         self.accessibilityIdentifier=@"mg.trackMenuBar";
@@ -1287,6 +1518,30 @@ static void MGAttachTrackMenuBar(UIViewController *controller) {
 %end
 %end
 
+%group MGSpotifyMiniPlayerContainerHooks
+%hook MGSpotifyNowPlayingBarContainer
+- (void)viewDidLayoutSubviews {
+    %orig;
+    MGStyleSpotifyMiniPlayerContainer((UIViewController *)self);
+}
+%end
+%end
+
+%group MGSpotifyMiniPlayerBarHooks
+%hook MGSpotifyNowPlayingBarController
+- (void)viewDidLayoutSubviews {
+    %orig;
+    UIViewController *vc=(UIViewController *)self;
+    UIViewController *parent=vc.parentViewController;
+    if (parent && [NSStringFromClass(parent.class) containsString:@"NowPlayingBarContainer"]) {
+        MGStyleSpotifyMiniPlayerContainer(parent);
+    } else if (vc.isViewLoaded && vc.view.window) {
+        MGStyleSpotifyMiniPlayer(vc.view);
+    }
+}
+%end
+%end
+
 %group MGFunkisHomeHooks
 %hook MGFunkisHomeController
 - (void)viewDidLayoutSubviews { %orig; MGMountVersionFooter(self); }
@@ -1294,6 +1549,29 @@ static void MGAttachTrackMenuBar(UIViewController *controller) {
 %end
 
 %group MangaGlassHooks
+%hook NSBundle
+- (id)objectForInfoDictionaryKey:(NSString *)key {
+    if (self==NSBundle.mainBundle && [key isEqualToString:@"UIDesignRequiresCompatibility"] && [[MGSettings shared] flag:@"glass"]) {
+        return @NO;
+    }
+    return %orig;
+}
+%end
+%hook CALayer
+- (void)setBackgroundColor:(CGColorRef)color {
+    if (color && MGShouldClearLayerColor(self, color)) {
+        self.opaque=NO;
+        %orig(NULL);
+        return;
+    }
+    %orig(color);
+}
+%end
+%hook CAGradientLayer
+- (void)setColors:(NSArray *)colors {
+    %orig(MGFilterGradientColors(self, colors));
+}
+%end
 %hook UIViewController
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
@@ -1304,6 +1582,7 @@ static void MGAttachTrackMenuBar(UIViewController *controller) {
 }
 - (void)viewDidLayoutSubviews {
     %orig;
+    MGStyleHostControllerLayout(self);
     UIView *bar=objc_getAssociatedObject(self,&MGTrackMenuBarKey);
     if (bar && bar.superview==self.view) [self.view bringSubviewToFront:bar];
 }
@@ -1319,15 +1598,18 @@ static void MGAttachTrackMenuBar(UIViewController *controller) {
 %end
 %hook UITabBar
 - (void)setHidden:(BOOL)hidden {
+    if ([self isKindOfClass:MGSystemTabBar.class]) { %orig(hidden); return; }
     if (objc_getAssociatedObject(self,&MGConcealedDockKey)) { %orig(YES); return; }
     %orig(hidden);
 }
 - (void)setAlpha:(CGFloat)alpha {
+    if ([self isKindOfClass:MGSystemTabBar.class]) { %orig(alpha); return; }
     if (objc_getAssociatedObject(self,&MGConcealedDockKey)) { %orig(0); return; }
     %orig(alpha);
 }
 - (void)layoutSubviews {
     %orig;
+    if ([self isKindOfClass:MGSystemTabBar.class]) return;
     if (objc_getAssociatedObject(self,&MGConcealedDockKey)) {
         self.layer.opacity=0; self.userInteractionEnabled=NO;
     }
@@ -1335,6 +1617,7 @@ static void MGAttachTrackMenuBar(UIViewController *controller) {
 }
 - (void)didMoveToWindow {
     %orig;
+    if ([self isKindOfClass:MGSystemTabBar.class]) return;
     if (self.window) { MGStyleBar(self); MGRefreshDock(self.window); }
 }
 %end
@@ -1436,6 +1719,8 @@ static void MGAttachTrackMenuBar(UIViewController *controller) {
     @autoreleasepool {
         NSString *bundle=[NSBundle mainBundle].bundleIdentifier.lowercaseString;
         if ([bundle containsString:@"spotify"] || NSClassFromString(@"SPTNowPlayingViewController")) {
+            // Patch UIDesignRequiresCompatibility -> NO before UIApplicationMain initializes UIKit.
+            MGEnableLiquidGlassRuntime();
             MGStreamEffectsStart();
             %init(MangaGlassHooks);
             Class legacy=objc_getClass("SPTContextMenuPresenterFactoryImplementation");
@@ -1446,6 +1731,10 @@ static void MGAttachTrackMenuBar(UIViewController *controller) {
             if (dock) { %init(MGSpotifyDockHooks, MGSpotifyTabBarView=dock); }
             Class container=objc_getClass("_TtC23NavigationUI_TabBarImpl15TabBarContainer");
             if (container) { %init(MGSpotifyDockContainerHooks, MGSpotifyTabBarContainer=container); }
+            Class miniContainer=objc_getClass("_TtC18NowPlaying_BarImpl36NowPlayingBarContainerViewController");
+            if (miniContainer) { %init(MGSpotifyMiniPlayerContainerHooks, MGSpotifyNowPlayingBarContainer=miniContainer); }
+            Class miniBar=objc_getClass("_TtC18NowPlaying_BarImpl27NowPlayingBarViewController");
+            if (miniBar) { %init(MGSpotifyMiniPlayerBarHooks, MGSpotifyNowPlayingBarController=miniBar); }
             Class home=objc_getClass("_TtC19Home_FunkisPageImpl20FunkisViewController");
             if (home) { %init(MGFunkisHomeHooks, MGFunkisHomeController=home); }
         }

@@ -1099,8 +1099,9 @@ static UIView *MGFindSpotifyMiniPlayerView(UIWindow *window, CGFloat dockTop) {
         UIView *view = queue[i];
         if (view.hidden || view.alpha < 0.05 || MGIsMangaGlassView(view)) continue;
         NSString *name = NSStringFromClass(view.class).lowercaseString;
-        BOOL matches = [name containsString:@"nowplayingbar"] || [name containsString:@"miniplayer"] ||
-                       [name containsString:@"nowplayingmini"] || [name containsString:@"playerbar"];
+        BOOL matches = [name containsString:@"nowplayingbar"] || [name containsString:@"nowplaying_bar"] ||
+                       [name containsString:@"miniplayer"] || [name containsString:@"nowplayingmini"] ||
+                       [name containsString:@"playerbar"];
         if (matches) {
             CGRect rect = [view convertRect:view.bounds toView:window];
             if (rect.size.width > size.width * 0.65 && rect.size.height >= 40 && rect.size.height <= 104 &&

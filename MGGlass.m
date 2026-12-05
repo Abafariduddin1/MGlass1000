@@ -4,9 +4,12 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <math.h>
+#include <stdatomic.h>
 
-static char MGStateKey, MGEffectKey, MGBarKey, MGStyledKey, MGWallpaperViewKey, MGMiniGlassKey, MGGradientOpacityKey;
+static char MGStateKey, MGEffectKey, MGBarKey, MGStyledKey, MGLayoutStampKey, MGWallpaperViewKey;
+static char MGMiniGlassKey, MGMiniCardKey, MGMiniRootKey, MGGradientOpacityKey;
 static NSHashTable<UIView *> *MGViews, *MGRoots, *MGBars, *MGMiniPlayers;
+static NSHashTable<UIViewController *> *MGMiniContainers;
 static NSHashTable<CALayer *> *MGGradients;
 static NSHashTable<UIViewController *> *MGControllers;
 static NSHashTable<UIWindow *> *MGWindows;
@@ -14,10 +17,16 @@ static NSUInteger MGThemeGeneration = 1;
 
 static UIImage *MGWallpaperCache = nil;
 static BOOL MGWallpaperChecked = NO;
+static atomic_bool MGHasWallpaperAtomic = false;
+static BOOL MGPlistPatchedFlag = NO;
+static __weak UIView *MGMiniActiveRoot = nil;
+static NSString *MGDockDiagStatus = @"Pending";
+static NSString *MGMiniDiagStatus = @"Waiting";
 
 @interface MGVisualState : NSObject
 @property (nonatomic, strong) UIColor *background, *tint, *text, *border;
 @property (nonatomic) CGFloat radius, borderWidth;
+@property (nonatomic) BOOL opaque;
 @property (nonatomic, strong) id configuration;
 @property (nonatomic) BOOL ownsButtonConfiguration;
 @property (nonatomic) BOOL hostBackgroundConfiguration;
@@ -85,6 +94,60 @@ static UIBlurEffect *MGMaterial(void) {
     return [UIBlurEffect effectWithStyle:MGLightTheme() ? UIBlurEffectStyleSystemThinMaterialLight : UIBlurEffectStyleSystemThinMaterialDark];
 }
 
+BOOL MGEnableLiquidGlassRuntime(void) {
+    BOOL glassOn = [[MGSettings shared] flag:@"glass"];
+    if (@available(iOS 26.0, *)) {
+        if (glassOn) {
+            @try {
+                id info = (__bridge id)CFBundleGetInfoDictionary(CFBundleGetMainBundle());
+                if ([info isKindOfClass:NSMutableDictionary.class]) {
+                    [(NSMutableDictionary *)info setObject:@NO forKey:@"UIDesignRequiresCompatibility"];
+                }
+                id val = [NSBundle.mainBundle objectForInfoDictionaryKey:@"UIDesignRequiresCompatibility"];
+                MGPlistPatchedFlag = (val && [val respondsToSelector:@selector(boolValue)] && ![val boolValue]);
+            } @catch (__unused NSException *ex) {
+                MGPlistPatchedFlag = NO;
+            }
+            NSUserDefaults *std = NSUserDefaults.standardUserDefaults;
+            [std setBool:YES forKey:@"LiquidGlassOverride"];
+            [std setBool:YES forKey:@"com.apple.SwiftUI.IgnoreSolariumOptOut"];
+        } else {
+            NSUserDefaults *std = NSUserDefaults.standardUserDefaults;
+            [std removeObjectForKey:@"LiquidGlassOverride"];
+            [std removeObjectForKey:@"com.apple.SwiftUI.IgnoreSolariumOptOut"];
+        }
+    }
+    return MGPlistPatchedFlag;
+}
+
+BOOL MGLiquidGlassPlistPatched(void) {
+    return MGPlistPatchedFlag;
+}
+
+void MGSetDockDiagnostics(NSString *status) {
+    if (status.length) MGDockDiagStatus = [status copy];
+}
+
+void MGSetMiniPlayerDiagnostics(NSString *status) {
+    if (status.length) MGMiniDiagStatus = [status copy];
+}
+
+NSString *MGGlassDiagnosticsSummary(void) {
+    BOOL native = MGUseNativeLiquidGlass();
+    BOOL lowPower = MGLowPowerMode();
+    BOOL reduceTrans = UIAccessibilityIsReduceTransparencyEnabled();
+    BOOL glassPref = [[MGSettings shared] flag:@"glass"];
+    NSString *pref = [[MGSettings shared] text:@"glassStyle"];
+    NSString *mat = [pref isEqualToString:@"clear"] ? @"Clear" : @"Adaptive";
+    NSString *mode = native ? [NSString stringWithFormat:@"Native UIGlassEffect (%@)", mat]
+        : !glassPref ? @"Off (Settings)"
+        : reduceTrans ? @"Fallback (Reduce Transparency)"
+        : lowPower ? @"Fallback (Low Power Mode)"
+        : @"Fallback (iOS < 26)";
+    return [NSString stringWithFormat:@"Status: %@ · Plist: %@ · Dock: %@ · Mini: %@",
+            mode, MGPlistPatchedFlag ? @"Active" : @"Hooked", MGDockDiagStatus, MGMiniDiagStatus];
+}
+
 BOOL MGUseNativeLiquidGlass(void) {
     if (!MGGlassEnabled() || MGLowPowerMode()) return NO;
     if (@available(iOS 26.0, *)) {
@@ -121,7 +184,9 @@ static UIVisualEffect *MGMakeNativeGlassEffect(NSInteger style, BOOL interactive
 UIVisualEffect *MGGlassEffectInteractive(BOOL interactive) {
     if (!MGGlassEnabled() || MGLowPowerMode()) return nil;
     NSString *pref = [[MGSettings shared] text:@"glassStyle"];
-    NSInteger style = [pref isEqualToString:@"regular"] ? 0 : 1;
+    // UIGlassEffectStyleRegular (0) is Apple Music's bright adaptive Liquid Glass;
+    // UIGlassEffectStyleClear (1) is ultra-clear pass-through.
+    NSInteger style = [pref isEqualToString:@"clear"] ? 1 : 0;
     UIVisualEffect *native = MGMakeNativeGlassEffect(style, interactive);
     return native ?: MGMaterial();
 }
@@ -160,10 +225,10 @@ static BOOL MGApplyCornerConfiguration(UIView *view, CGFloat radius, BOOL capsul
         } else {
             Class radCls = NSClassFromString(@"UICornerRadius");
             SEL fixedSel = NSSelectorFromString(@"fixedRadius:");
-            SEL withRadSel = NSSelectorFromString(@"configurationWithRadius:");
-            if (radCls && [radCls respondsToSelector:fixedSel] && [cfgCls respondsToSelector:withRadSel]) {
+            SEL uniformSel = NSSelectorFromString(@"configurationWithUniformRadius:");
+            if (radCls && [radCls respondsToSelector:fixedSel] && [cfgCls respondsToSelector:uniformSel]) {
                 id rad = ((id (*)(id, SEL, CGFloat))objc_msgSend)(radCls, fixedSel, radius);
-                if (rad) cfg = ((id (*)(id, SEL, id))objc_msgSend)(cfgCls, withRadSel, rad);
+                if (rad) cfg = ((id (*)(id, SEL, id))objc_msgSend)(cfgCls, uniformSel, rad);
             }
         }
         if (cfg) {
@@ -180,6 +245,13 @@ static void MGClearEffectSafely(UIVisualEffectView *surface) {
         surface.effect = MGMaterial();
     }
     surface.effect = nil;
+}
+
+UIVisualEffectView *MGCreateGlassView(CGFloat radius, BOOL capsule, BOOL interactive) {
+    UIVisualEffect *initial = MGUseNativeLiquidGlass() ? MGGlassEffectInteractive(interactive) : nil;
+    UIVisualEffectView *surface = [[UIVisualEffectView alloc] initWithEffect:initial];
+    MGStyleGlassSurface(surface, radius, capsule, interactive);
+    return surface;
 }
 
 void MGStyleGlassSurface(UIVisualEffectView *surface, CGFloat radius, BOOL capsule, BOOL interactive) {
@@ -341,12 +413,16 @@ UIImage *MGCustomBackgroundImage(void) {
         if ([NSFileManager.defaultManager fileExistsAtPath:url.path]) {
             MGWallpaperCache = [UIImage imageWithContentsOfFile:url.path];
         }
+        atomic_store_explicit(&MGHasWallpaperAtomic, MGWallpaperCache != nil, memory_order_relaxed);
     }
     return MGWallpaperCache;
 }
 
 BOOL MGHasCustomBackground(void) {
-    return MGCustomBackgroundImage() != nil;
+    if (!MGWallpaperChecked && NSThread.isMainThread) {
+        (void)MGCustomBackgroundImage();
+    }
+    return atomic_load_explicit(&MGHasWallpaperAtomic, memory_order_relaxed);
 }
 
 BOOL MGSaveCustomBackgroundFromData(NSData *data, NSError **error) {
@@ -407,6 +483,7 @@ BOOL MGSaveCustomBackgroundFromData(NSData *data, NSError **error) {
     void (^commit)(void) = ^{
         MGWallpaperCache = resized;
         MGWallpaperChecked = YES;
+        atomic_store_explicit(&MGHasWallpaperAtomic, true, memory_order_relaxed);
         [[MGSettings shared] setValue:@(CACurrentMediaTime()) forPreference:@"backgroundImage"];
     };
     if (NSThread.isMainThread) commit();
@@ -419,6 +496,7 @@ void MGRemoveCustomBackground(void) {
     void (^commit)(void) = ^{
         MGWallpaperCache = nil;
         MGWallpaperChecked = YES;
+        atomic_store_explicit(&MGHasWallpaperAtomic, false, memory_order_relaxed);
         [[MGSettings shared] setValue:@"" forPreference:@"backgroundImage"];
     };
     if (NSThread.isMainThread) commit();
@@ -475,6 +553,7 @@ static MGVisualState *MGRemember(UIView *view) {
         state.tint = view.tintColor;
         state.radius = view.layer.cornerRadius;
         state.borderWidth = view.layer.borderWidth;
+        state.opaque = view.opaque;
         if (view.layer.borderColor) state.border = [UIColor colorWithCGColor:view.layer.borderColor];
         if ([view isKindOfClass:[UILabel class]]) state.text = ((UILabel *)view).textColor;
         objc_setAssociatedObject(view, &MGStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -488,6 +567,8 @@ static void MGRestore(UIView *view) {
     objc_setAssociatedObject(view, &MGEffectKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     MGVisualState *state = objc_getAssociatedObject(view, &MGStateKey);
     if (!state) return;
+    view.opaque = state.opaque;
+    view.layer.opaque = state.opaque;
     view.backgroundColor = state.background;
     view.tintColor = state.tint;
     view.layer.cornerRadius = state.radius;
@@ -515,16 +596,16 @@ void MGInstallGlass(UIView *view) {
     if (!MGGlassEnabled()) { MGRestore(view); view.backgroundColor = MGBackgroundColor(); return; }
     if (state.generation == MGThemeGeneration && objc_getAssociatedObject(view, &MGEffectKey)) return;
     [objc_getAssociatedObject(view, &MGEffectKey) removeFromSuperview];
-    UIVisualEffectView *effect = [[UIVisualEffectView alloc] initWithEffect:nil];
+    UIVisualEffectView *effect = MGCreateGlassView([[MGSettings shared] number:@"roundness"], NO, NO);
     effect.accessibilityIdentifier = @"mg.panelGlass";
     effect.frame = view.bounds;
     effect.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     effect.userInteractionEnabled = NO;
     effect.accessibilityElementsHidden = YES;
     effect.layer.zPosition = -1;
-    MGStyleGlassSurface(effect, [[MGSettings shared] number:@"roundness"], NO, NO);
     [view insertSubview:effect atIndex:0];
     view.backgroundColor = UIColor.clearColor;
+    view.opaque = NO;
     objc_setAssociatedObject(view, &MGEffectKey, effect, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     state.generation = MGThemeGeneration;
 }
@@ -586,7 +667,7 @@ void MGStyleButton(UIButton *button) {
 static BOOL MGSpotifyController(UIViewController *controller) {
     if (!controller.isViewLoaded) return NO;
     NSString *name = NSStringFromClass(controller.class);
-    if ([name hasPrefix:@"MG"] || [name hasPrefix:@"Manga"]) return NO;
+    if ([name hasPrefix:@"MG"] || [name hasPrefix:@"Manga"] || [name hasPrefix:@"PHPicker"]) return NO;
     NSBundle *bundle = [NSBundle bundleForClass:controller.class];
     return [name hasPrefix:@"SPT"] || [bundle.bundleIdentifier.lowercaseString containsString:@"spotify"] || bundle == NSBundle.mainBundle;
 }
@@ -598,9 +679,15 @@ static BOOL MGIsPresentedController(UIViewController *controller) {
     return NO;
 }
 
+static BOOL MGIsFullScreenNowPlayingController(UIViewController *controller) {
+    if (!controller) return NO;
+    NSString *lower = NSStringFromClass(controller.class).lowercaseString;
+    return [lower containsString:@"nowplaying"] && ![lower containsString:@"bar"] && ![lower containsString:@"mini"];
+}
+
 static UIViewController *MGHostOwner(UIView *view) {
     UIResponder *owner = view.nextResponder;
-    for (NSUInteger depth = 0; owner && depth < 24; depth++, owner = owner.nextResponder) {
+    for (NSUInteger depth = 0; owner && depth < 28; depth++, owner = owner.nextResponder) {
         if ([owner isKindOfClass:[UIViewController class]]) {
             return MGSpotifyController((UIViewController *)owner) ? (UIViewController *)owner : nil;
         }
@@ -609,8 +696,9 @@ static UIViewController *MGHostOwner(UIView *view) {
 }
 
 static BOOL MGIsSpotifyMiniPlayerClass(NSString *lower) {
-    return [lower containsString:@"nowplayingbar"] || [lower containsString:@"miniplayer"] ||
-           [lower containsString:@"nowplayingmini"] || [lower containsString:@"playerbar"];
+    return [lower containsString:@"nowplayingbar"] || [lower containsString:@"nowplaying_bar"] ||
+           [lower containsString:@"miniplayer"] || [lower containsString:@"nowplayingmini"] ||
+           [lower containsString:@"playerbar"];
 }
 
 static BOOL MGProtectedChrome(UIView *view) {
@@ -627,15 +715,37 @@ static BOOL MGProtectedChrome(UIView *view) {
 
 static BOOL MGHostView(UIView *view) { return !MGProtectedChrome(view) && MGHostOwner(view) != nil; }
 
+static BOOL MGIsDarkNeutralCGColor(CGColorRef color) {
+    if (!color || CFGetTypeID(color) != CGColorGetTypeID()) return NO;
+    CGFloat a = CGColorGetAlpha(color);
+    if (a < 0.45) return NO;
+    const CGFloat *c = CGColorGetComponents(color);
+    size_t n = CGColorGetNumberOfComponents(color);
+    if (n == 2) {
+        CGFloat w = c[0];
+        return w <= 0.28 || (a >= 0.85 && w >= 0.88);
+    }
+    if (n >= 4) {
+        CGFloat r = c[0], g = c[1], b = c[2];
+        CGFloat hi = MAX(r, MAX(g, b)), lo = MIN(r, MIN(g, b));
+        CGFloat spread = hi - lo;
+        if (spread <= 0.12 && hi <= 0.28) return YES;
+        return a >= 0.85 && spread <= 0.08 && hi >= 0.88;
+    }
+    return NO;
+}
+
 static BOOL MGColorIsNeutralSurface(UIColor *color, UITraitCollection *traits) {
     if (!color || color == UIColor.clearColor) return NO;
     UIColor *resolved = traits ? [color resolvedColorWithTraitCollection:traits] : color;
     CGFloat r = 0, g = 0, b = 0, a = 0;
-    if (![resolved getRed:&r green:&g blue:&b alpha:&a]) return NO;
+    if (![resolved getRed:&r green:&g blue:&b alpha:&a]) {
+        return MGIsDarkNeutralCGColor(resolved.CGColor);
+    }
     if (a < 0.05) return NO;
     CGFloat hi = MAX(r, MAX(g, b)), lo = MIN(r, MIN(g, b));
     CGFloat spread = hi - lo;
-    // Catch Spotify dark charcoal (#121212 / #181818 / #1A1A1F) and opaque light neutral surfaces,
+    // Catch Spotify dark charcoal (#000000 / #121212 / #181818 / #1F1F1F) and opaque light neutral surfaces,
     // without touching colored buttons (green Play) or translucent white chips (alpha ~ 0.15).
     if (a >= 0.45 && spread <= 0.12 && hi <= 0.30) return YES;
     return a >= 0.80 && spread <= 0.09;
@@ -643,39 +753,69 @@ static BOOL MGColorIsNeutralSurface(UIColor *color, UITraitCollection *traits) {
 
 static void MGSoftenSurface(UIView *view) {
     if (!view) return;
-    UIColor *current = view.backgroundColor;
-    if (!current || current == UIColor.clearColor) return;
     CGSize sz = view.bounds.size;
     // Never strip tiny badges, indicator dots, or thin progress tracks.
     if (sz.height > 0 && sz.height <= 6) return;
-    if (sz.width > 0 && sz.width <= 44 && sz.height > 0 && sz.height <= 44) return;
-    if (!MGColorIsNeutralSurface(current, view.traitCollection)) return;
+    if (sz.width > 0 && sz.width <= 46 && sz.height > 0 && sz.height <= 46) return;
+    UIColor *current = view.backgroundColor;
+    CGColorRef layerColor = view.layer.backgroundColor;
+    BOOL matchView = current && current != UIColor.clearColor && MGColorIsNeutralSurface(current, view.traitCollection);
+    BOOL matchLayer = !matchView && layerColor && MGIsDarkNeutralCGColor(layerColor);
+    if (!matchView && !matchLayer) {
+        // Even an already-clear wrapper marked opaque can composite black.
+        if (MGHasCustomBackground() && view.opaque && (!current || current == UIColor.clearColor) && !layerColor &&
+            ![view isKindOfClass:UIImageView.class] && ![view isKindOfClass:UILabel.class] && ![view isKindOfClass:UIControl.class]) {
+            view.opaque = NO;
+            view.layer.opaque = NO;
+        }
+        return;
+    }
     MGRemember(view);
     view.backgroundColor = UIColor.clearColor;
+    view.layer.backgroundColor = NULL;
+    view.opaque = NO;
+    view.layer.opaque = NO;
+}
+
+static BOOL MGGradientIsDarkNeutralOnly(NSArray *colors) {
+    if (!colors.count) return NO;
+    BOOL hasDarkOpaqueStop = NO;
+    BOOL hasVividStop = NO;
+    for (id item in colors) {
+        CGColorRef cg = (__bridge CGColorRef)item;
+        if (!cg || CFGetTypeID(cg) != CGColorGetTypeID()) continue;
+        CGFloat a = CGColorGetAlpha(cg);
+        const CGFloat *c = CGColorGetComponents(cg);
+        size_t n = CGColorGetNumberOfComponents(cg);
+        if (n == 2) {
+            if (a >= 0.55 && c[0] <= 0.25) hasDarkOpaqueStop = YES;
+        } else if (n >= 4) {
+            CGFloat hi = MAX(c[0], MAX(c[1], c[2])), lo = MIN(c[0], MIN(c[1], c[2]));
+            if (a >= 0.55 && hi <= 0.25 && (hi - lo) <= 0.14) hasDarkOpaqueStop = YES;
+            if (a >= 0.45 && (hi - lo) > 0.30 && hi > 0.40) hasVividStop = YES;
+        }
+    }
+    return hasDarkOpaqueStop && !hasVividStop;
 }
 
 static void MGSoftenDarkGradients(UIView *view) {
     if (!view || !MGHasCustomBackground()) return;
     CGSize sz = view.bounds.size;
-    if (sz.width < 120 || sz.height < 40) return;
+    if (sz.width < 100 || sz.height < 28) return;
+    if ([view.layer isKindOfClass:CAGradientLayer.class] && view.layer.opacity >= 0.01f) {
+        CAGradientLayer *grad = (CAGradientLayer *)view.layer;
+        if (MGGradientIsDarkNeutralOnly(grad.colors)) {
+            if (!objc_getAssociatedObject(grad, &MGGradientOpacityKey)) {
+                objc_setAssociatedObject(grad, &MGGradientOpacityKey, @(grad.opacity), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                [MGGradients addObject:grad];
+            }
+            grad.opacity = 0.0f;
+        }
+    }
     for (CALayer *layer in view.layer.sublayers) {
         if (![layer isKindOfClass:CAGradientLayer.class] || layer.opacity < 0.01f) continue;
         CAGradientLayer *grad = (CAGradientLayer *)layer;
-        NSArray *colors = grad.colors;
-        if (!colors.count) continue;
-        BOOL hasDarkOpaqueStop = NO;
-        BOOL hasVividStop = NO;
-        for (id item in colors) {
-            CGColorRef cg = (__bridge CGColorRef)item;
-            if (!cg) continue;
-            UIColor *c = [UIColor colorWithCGColor:cg];
-            CGFloat r = 0, g = 0, b = 0, a = 0;
-            if (![c getRed:&r green:&g blue:&b alpha:&a]) continue;
-            CGFloat hi = MAX(r, MAX(g, b)), lo = MIN(r, MIN(g, b));
-            if (a >= 0.65 && hi <= 0.25 && (hi - lo) <= 0.14) hasDarkOpaqueStop = YES;
-            if (a >= 0.5 && (hi - lo) > 0.35 && hi > 0.45) hasVividStop = YES;
-        }
-        if (hasDarkOpaqueStop && !hasVividStop) {
+        if (MGGradientIsDarkNeutralOnly(grad.colors)) {
             if (!objc_getAssociatedObject(layer, &MGGradientOpacityKey)) {
                 objc_setAssociatedObject(layer, &MGGradientOpacityKey, @(layer.opacity), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 [MGGradients addObject:layer];
@@ -685,55 +825,264 @@ static void MGSoftenDarkGradients(UIView *view) {
     }
 }
 
+#pragma mark - Real-Time Layer & Gradient Repaint Interception
+
+static BOOL MGIsInsideMiniPlayer(UIView *view) {
+    UIView *miniRoot = MGMiniActiveRoot;
+    if (!miniRoot || !view) return NO;
+    for (UIView *v = view; v; v = v.superview) {
+        if ([v isKindOfClass:UIVisualEffectView.class] || [v.accessibilityIdentifier hasPrefix:@"mg."]) return NO;
+        if (v == miniRoot || objc_getAssociatedObject(v, &MGMiniCardKey) != nil) return YES;
+    }
+    return NO;
+}
+
+BOOL MGShouldClearLayerColor(CALayer *layer, CGColorRef color) {
+    if (!color || !NSThread.isMainThread) return NO;
+    BOOL wallpaper = atomic_load_explicit(&MGHasWallpaperAtomic, memory_order_relaxed);
+    UIView *miniRoot = MGMiniActiveRoot;
+    if (!wallpaper && !miniRoot) return NO;
+
+    // Path 1: Keep Spotify's mini-player card transparent so our Apple Music Liquid Glass
+    // capsule never gets painted over with black or solid album color on track changes.
+    if (miniRoot && MGGlassEnabled()) {
+        id del = layer.delegate;
+        if ([del isKindOfClass:UIView.class]) {
+            UIView *view = (UIView *)del;
+            if (view.layer == layer && MGIsInsideMiniPlayer(view)) {
+                CGSize sz = view.bounds.size;
+                // Keep progress bar (height <= 4), small dots/avatars, images, labels, and compact controls.
+                BOOL keep = [view isKindOfClass:UIImageView.class] || [view isKindOfClass:UILabel.class] ||
+                    ([view isKindOfClass:UIControl.class] && sz.width > 0 && sz.width <= 100) ||
+                    (sz.height > 0 && sz.height <= 4.5) ||
+                    (sz.width > 0 && sz.width <= 32 && sz.height > 0 && sz.height <= 32);
+                if (!keep && CGColorGetAlpha(color) >= 0.05) {
+                    return YES;
+                }
+            }
+        }
+    }
+
+    if (!wallpaper) return NO;
+
+    // Path 2: Custom wallpaper active — pure-C fast check before touching UIKit hierarchy.
+    if (!MGIsDarkNeutralCGColor(color)) return NO;
+
+    id del = layer.delegate;
+    if (![del isKindOfClass:UIView.class]) return NO;
+    UIView *view = (UIView *)del;
+    if (view.layer != layer || !view.window) return NO;
+
+    // Skip controls, text, images, and glass surfaces themselves.
+    if ([view isKindOfClass:UIControl.class] || [view isKindOfClass:UIImageView.class] ||
+        [view isKindOfClass:UILabel.class] || [view isKindOfClass:UIVisualEffectView.class] ||
+        [view isKindOfClass:UITextField.class] || [view isKindOfClass:UITextView.class]) {
+        return NO;
+    }
+
+    CGSize sz = view.bounds.size;
+    if (sz.height > 0 && sz.height <= 6) return NO;
+    if (sz.width > 0 && sz.width <= 48 && sz.height > 0 && sz.height <= 48) return NO;
+
+    // Protect MangaGlass chrome, system bars, and anything inside a Liquid Glass surface.
+    for (UIView *v = view; v; v = v.superview) {
+        if ([v isKindOfClass:UIVisualEffectView.class] || [v isKindOfClass:UITabBar.class] ||
+            [v isKindOfClass:UINavigationBar.class] || [v isKindOfClass:UIToolbar.class]) {
+            return NO;
+        }
+        if ([v.accessibilityIdentifier hasPrefix:@"mg."]) return NO;
+    }
+
+    // Only clear on main Spotify screens (never presented sheets, Settings, My Songs, Manga, or full-screen NPV).
+    UIViewController *owner = MGHostOwner(view);
+    if (!owner || MGIsPresentedController(owner) || MGIsFullScreenNowPlayingController(owner)) {
+        return NO;
+    }
+    return YES;
+}
+
+NSArray *MGFilterGradientColors(CAGradientLayer *layer, NSArray *colors) {
+    if (!colors.count || !NSThread.isMainThread) return colors;
+    BOOL wallpaper = atomic_load_explicit(&MGHasWallpaperAtomic, memory_order_relaxed);
+    if (!wallpaper) return colors;
+    if (!MGGradientIsDarkNeutralOnly(colors)) return colors;
+
+    UIView *view = nil;
+    for (CALayer *cur = layer; cur && !view; cur = cur.superlayer) {
+        if ([cur.delegate isKindOfClass:UIView.class]) view = (UIView *)cur.delegate;
+    }
+    if (!view || !view.window) return colors;
+    CGSize sz = layer.bounds.size;
+    if (sz.width > 0 && sz.width < 100) return colors;
+    if (sz.height > 0 && sz.height < 24) return colors;
+    for (UIView *v = view; v; v = v.superview) {
+        if ([v isKindOfClass:UIVisualEffectView.class] || [v.accessibilityIdentifier hasPrefix:@"mg."]) return colors;
+    }
+    UIViewController *owner = MGHostOwner(view);
+    if (!owner || MGIsPresentedController(owner) || MGIsFullScreenNowPlayingController(owner)) return colors;
+
+    NSMutableArray *mapped = [NSMutableArray arrayWithCapacity:colors.count];
+    CGColorRef clearCG = UIColor.clearColor.CGColor;
+    for (NSUInteger i = 0; i < colors.count; i++) {
+        [mapped addObject:(__bridge id)clearCG];
+    }
+    return mapped;
+}
+
+#pragma mark - Apple Music Liquid Glass Mini-Player
+
+static UIView *MGFindMiniPlayerCard(UIView *host) {
+    UIView *cached = objc_getAssociatedObject(host, &MGMiniCardKey);
+    if (cached && [cached isDescendantOfView:host] && cached.bounds.size.width >= 180 && cached.bounds.size.height >= 36) {
+        return cached;
+    }
+    UIView *bestPainted = nil;
+    CGFloat bestPaintedArea = 0;
+    UIView *bestFallback = nil;
+    CGFloat bestFallbackArea = 0;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:host];
+    for (NSUInteger i = 0; i < queue.count && i < 120; i++) {
+        UIView *v = queue[i];
+        if (v.hidden || v.alpha < 0.05 || [v isKindOfClass:UIVisualEffectView.class] || [v.accessibilityIdentifier hasPrefix:@"mg."]) continue;
+        if (v != host) {
+            CGSize sz = v.bounds.size;
+            if (sz.width >= 200 && sz.height >= 40 && sz.height <= 120) {
+                CGRect inHost = [v convertRect:v.bounds toView:host];
+                if (CGRectGetWidth(inHost) >= 200 && CGRectGetHeight(inHost) >= 40 && CGRectGetHeight(inHost) <= 120) {
+                    CGFloat area = sz.width * sz.height;
+                    CGColorRef bg = v.layer.backgroundColor ?: v.backgroundColor.CGColor;
+                    BOOL painted = bg && CGColorGetAlpha(bg) > 0.2;
+                    if (painted && area > bestPaintedArea) {
+                        bestPaintedArea = area;
+                        bestPainted = v;
+                    }
+                    if (area > bestFallbackArea && sz.width <= host.bounds.size.width - 4) {
+                        bestFallbackArea = area;
+                        bestFallback = v;
+                    }
+                }
+            }
+        }
+        if (![v isKindOfClass:UIImageView.class] && ![v isKindOfClass:UILabel.class] && queue.count < 120) {
+            [queue addObjectsFromArray:v.subviews];
+        }
+    }
+    UIView *found = bestPainted ?: bestFallback;
+    if (found) {
+        objc_setAssociatedObject(host, &MGMiniCardKey, found, OBJC_ASSOCIATION_ASSIGN);
+        objc_setAssociatedObject(found, &MGMiniCardKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return found;
+}
+
+static void MGStripMiniPlayerCard(UIView *view, UIView *card) {
+    if (!view || [view isKindOfClass:UIVisualEffectView.class] || [view.accessibilityIdentifier hasPrefix:@"mg."]) return;
+    CGSize sz = view.bounds.size;
+    BOOL isProgress = (sz.height > 0 && sz.height <= 4.5);
+    BOOL isTiny = (sz.width > 0 && sz.width <= 32 && sz.height > 0 && sz.height <= 32);
+    BOOL isContent = [view isKindOfClass:UIImageView.class] || [view isKindOfClass:UILabel.class] ||
+                     ([view isKindOfClass:UIControl.class] && sz.width > 0 && sz.width <= 100);
+    if (!isProgress && !isTiny && !isContent) {
+        if (view.backgroundColor && view.backgroundColor != UIColor.clearColor) {
+            MGRemember(view);
+            view.backgroundColor = UIColor.clearColor;
+        }
+        view.layer.backgroundColor = NULL;
+        view.opaque = NO;
+        view.layer.opaque = NO;
+        if ([view.layer isKindOfClass:CAGradientLayer.class] || [NSStringFromClass(view.class) containsString:@"GradientView"]) {
+            view.hidden = YES;
+        }
+        for (CALayer *sub in view.layer.sublayers) {
+            if ([sub isKindOfClass:CAGradientLayer.class]) sub.hidden = YES;
+        }
+    }
+    // Round square artwork neatly inside the capsule (Apple Music look).
+    if (view != card && sz.width >= 30 && sz.width <= 54 && fabs(sz.width - sz.height) <= 2.0 && ![view isKindOfClass:UIControl.class]) {
+        CGRect inCard = [view convertRect:view.bounds toView:card];
+        if (CGRectGetMinX(inCard) < CGRectGetWidth(card.bounds) * 0.35) {
+            view.layer.cornerRadius = 10;
+            view.layer.cornerCurve = kCACornerCurveContinuous;
+            view.clipsToBounds = YES;
+        }
+    }
+    for (UIView *sub in view.subviews) MGStripMiniPlayerCard(sub, card);
+}
+
+static void MGApplyMiniPlayerGlass(UIView *host, UIView *card) {
+    if (!host || !card || !host.window) return;
+    if (!MGGlassEnabled()) return;
+    MGMiniActiveRoot = host;
+    objc_setAssociatedObject(host, &MGMiniRootKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    CGRect frame = (card == host) ? host.bounds : [card convertRect:card.bounds toView:host];
+    if (frame.size.width < 160 || frame.size.height < 36) return;
+
+    // Shape the card into a clean floating Apple Music capsule.
+    CGFloat radius = CGRectGetHeight(card.bounds) / 2.0;
+    if (card != host) {
+        if (fabs(card.layer.cornerRadius - radius) > 0.5) {
+            card.layer.cornerRadius = radius;
+            card.layer.cornerCurve = kCACornerCurveContinuous;
+        }
+        card.clipsToBounds = YES;
+    }
+    MGStripMiniPlayerCard(card, card);
+    host.backgroundColor = UIColor.clearColor;
+    host.layer.backgroundColor = NULL;
+    host.opaque = NO;
+    host.layer.opaque = NO;
+
+    UIVisualEffectView *glass = objc_getAssociatedObject(host, &MGMiniGlassKey);
+    BOOL needStyle = !glass || (glass.tag != (NSInteger)MGThemeGeneration);
+    if (!glass) {
+        glass = MGCreateGlassView(radius, YES, YES);
+        glass.accessibilityIdentifier = @"mg.spotifyMiniGlass";
+        glass.userInteractionEnabled = NO;
+        glass.accessibilityElementsHidden = YES;
+        objc_setAssociatedObject(host, &MGMiniGlassKey, glass, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (!CGRectEqualToRect(glass.frame, frame)) {
+        glass.frame = frame;
+        needStyle = YES;
+    }
+    if (glass.superview != host) {
+        [host insertSubview:glass atIndex:0];
+    } else if (host.subviews.firstObject != glass) {
+        [host sendSubviewToBack:glass];
+    }
+    if (needStyle) {
+        // Pure Apple Music iOS 26 Liquid Glass capsule — ZERO dark black wash painted over it.
+        MGStyleGlassSurface(glass, radius, YES, YES);
+        glass.tag = (NSInteger)MGThemeGeneration;
+    }
+    MGSetMiniPlayerDiagnostics(MGUseNativeLiquidGlass() ? @"Liquid Capsule" : @"Fallback");
+}
+
+void MGStyleSpotifyMiniPlayerContainer(UIViewController *container) {
+    if (!container || !NSThread.isMainThread || !container.isViewLoaded || !container.view.window) return;
+    if (MGIsPresentedController(container)) return;
+    MGStartGlassObservers();
+    [MGMiniContainers addObject:container];
+    UIView *host = container.view;
+    UIView *card = MGFindMiniPlayerCard(host);
+    if (card) {
+        MGApplyMiniPlayerGlass(host, card);
+    } else {
+        MGApplyMiniPlayerGlass(host, host);
+    }
+}
+
 void MGStyleSpotifyMiniPlayer(UIView *bar) {
     if (!bar || !NSThread.isMainThread || !bar.window) return;
     MGStartGlassObservers();
     [MGMiniPlayers addObject:bar];
-    UIVisualEffectView *glass = objc_getAssociatedObject(bar, &MGMiniGlassKey);
-    BOOL needStyle = !glass || (glass.tag != (NSInteger)MGThemeGeneration);
-    if (!glass) {
-        glass = [[UIVisualEffectView alloc] initWithEffect:nil];
-        glass.accessibilityIdentifier = @"mg.spotifyMiniGlass";
-        glass.userInteractionEnabled = NO;
-        glass.accessibilityElementsHidden = YES;
-        glass.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        glass.layer.zPosition = -1;
-        objc_setAssociatedObject(bar, &MGMiniGlassKey, glass, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // If the container VC hook already styled an ancestor, don't stack a second glass pane.
+    for (UIView *anc = bar.superview; anc; anc = anc.superview) {
+        if (objc_getAssociatedObject(anc, &MGMiniGlassKey)) return;
     }
-    glass.frame = bar.bounds;
-    if (glass.superview != bar) {
-        [bar insertSubview:glass atIndex:0];
-    } else if (bar.subviews.firstObject != glass) {
-        [bar sendSubviewToBack:glass];
-    }
-    if (needStyle) {
-        CGFloat radius = MIN(16, CGRectGetHeight(bar.bounds) / 2);
-        if (radius < 10) radius = 14;
-        MGStyleGlassSurface(glass, radius, NO, YES);
-        // Add a gentle legibility wash so white track title / AirPods text stays razor-sharp over busy photos.
-        if (MGUseNativeLiquidGlass()) {
-            glass.contentView.backgroundColor = [MGBackgroundColor() colorWithAlphaComponent:MGLightTheme() ? 0.22 : 0.34];
-        } else if (MGGlassEnabled() && !MGLowPowerMode()) {
-            glass.contentView.backgroundColor = [MGBackgroundColor() colorWithAlphaComponent:0.42];
-        }
-        glass.tag = (NSInteger)MGThemeGeneration;
-    }
-    // Clear Spotify's own flat opaque container paint so our Liquid Glass card shines cleanly behind its controls.
-    if (bar.backgroundColor && bar.backgroundColor != UIColor.clearColor) {
-        MGRemember(bar);
-        bar.backgroundColor = UIColor.clearColor;
-    }
-    for (UIView *child in bar.subviews) {
-        if (child == glass || [child.accessibilityIdentifier hasPrefix:@"mg."]) continue;
-        if ([child isKindOfClass:UIControl.class] || [child isKindOfClass:UIImageView.class] || [child isKindOfClass:UILabel.class]) continue;
-        CGSize csz = child.bounds.size;
-        if (csz.width >= bar.bounds.size.width * 0.75 && csz.height >= bar.bounds.size.height * 0.65) {
-            if (child.backgroundColor && child.backgroundColor != UIColor.clearColor) {
-                MGRemember(child);
-                child.backgroundColor = UIColor.clearColor;
-            }
-        }
-    }
+    UIView *card = MGFindMiniPlayerCard(bar) ?: bar;
+    MGApplyMiniPlayerGlass(bar, card);
 }
 
 void MGStyleHostControl(UIView *view) {
@@ -824,13 +1173,21 @@ static void MGSoftenCellBackgroundConfig(UIView *view) {
 
 void MGStyleHostListSurface(UIView *view) {
     if (!NSThread.isMainThread || !view.window || !MGHostView(view)) return;
+    UIViewController *owner = MGHostOwner(view);
+    if (MGIsPresentedController(owner) || MGIsFullScreenNowPlayingController(owner)) return;
     MGSoftenSurface(view);
-    if ([view isKindOfClass:UITableView.class]) {
-        MGSoftenSurface(((UITableView *)view).backgroundView);
-        return;
-    }
-    if ([view isKindOfClass:UICollectionView.class]) {
-        MGSoftenSurface(((UICollectionView *)view).backgroundView);
+    if ([view isKindOfClass:UITableView.class] || [view isKindOfClass:UICollectionView.class]) {
+        UIView *bg = [view isKindOfClass:UITableView.class] ? ((UITableView *)view).backgroundView : ((UICollectionView *)view).backgroundView;
+        if (bg) MGSoftenSurface(bg);
+        // Clear wrapper containers around Your Library / Playlist lists (e.g. YourLibraryContentView).
+        if (MGHasCustomBackground()) {
+            UIView *anc = view.superview;
+            for (NSUInteger depth = 0; anc && anc != view.window && depth < 5; depth++, anc = anc.superview) {
+                if (MGProtectedChrome(anc)) break;
+                MGSoftenSurface(anc);
+                MGSoftenDarkGradients(anc);
+            }
+        }
         return;
     }
     MGSoftenCellBackgroundConfig(view);
@@ -845,7 +1202,7 @@ void MGStyleHostListSurface(UIView *view) {
         MGSoftenDarkGradients(content);
     }
     NSMutableArray<UIView *> *queue = [content.subviews mutableCopy];
-    for (NSUInteger i = 0; i < queue.count && i < 36; i++) {
+    for (NSUInteger i = 0; i < queue.count && i < 64; i++) {
         UIView *child = queue[i];
         if (child.hidden || child.alpha < .01 || MGProtectedChrome(child)) continue;
         if ([child isKindOfClass:[UIImageView class]]) continue;
@@ -853,7 +1210,31 @@ void MGStyleHostListSurface(UIView *view) {
         if ([child isKindOfClass:[UIControl class]]) continue;
         MGSoftenSurface(child);
         MGSoftenDarkGradients(child);
-        if (queue.count < 36) [queue addObjectsFromArray:child.subviews];
+        if (queue.count < 64) [queue addObjectsFromArray:child.subviews];
+    }
+}
+
+static void MGSweepHostSubtree(UIView *root, BOOL showWallpaper, BOOL includeControls) {
+    NSMutableArray *queue = [root.subviews mutableCopy];
+    for (NSUInteger i = 0; i < queue.count && i < 420; i++) {
+        UIView *view = queue[i];
+        if (view.hidden || view.alpha < .01) continue;
+        if ([view isKindOfClass:[UINavigationBar class]] || [view isKindOfClass:[UITabBar class]] || [view isKindOfClass:[UIToolbar class]]) {
+            if (includeControls) MGStyleBar(view);
+            continue;
+        }
+        if (MGProtectedChrome(view) || [view isKindOfClass:[UIImageView class]]) continue;
+        if ([view isKindOfClass:[UIButton class]]) {
+            if (includeControls) MGStyleHostControl(view);
+            continue;
+        }
+        if ([view isKindOfClass:[UILabel class]]) {
+            if (includeControls) MGStyleHostControl(view);
+            continue;
+        }
+        MGSoftenSurface(view);
+        if (showWallpaper) MGSoftenDarkGradients(view);
+        if (queue.count < 480) [queue addObjectsFromArray:view.subviews];
     }
 }
 
@@ -863,31 +1244,48 @@ void MGStyleHostController(UIViewController *controller) {
     [MGControllers addObject:controller];
     UIView *root = controller.view;
     if (root.window) MGUpdateWindowWallpaper(root.window);
-    if ([objc_getAssociatedObject(controller, &MGStyledKey) unsignedIntegerValue] == MGThemeGeneration) return;
+    BOOL showWallpaper = MGHasCustomBackground() && !MGIsPresentedController(controller) && !MGIsFullScreenNowPlayingController(controller);
+    if ([objc_getAssociatedObject(controller, &MGStyledKey) unsignedIntegerValue] == MGThemeGeneration) {
+        // Re-sweep dynamically added containers/headers when returning to a tab with a custom photo.
+        if (showWallpaper) {
+            MGSoftenSurface(root);
+            MGSweepHostSubtree(root, YES, NO);
+        }
+        return;
+    }
     objc_setAssociatedObject(controller, &MGStyledKey, @(MGThemeGeneration), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    BOOL showWallpaper = MGHasCustomBackground() && !MGIsPresentedController(controller);
     if (!MGProtectedChrome(root) && root.bounds.size.width >= root.window.bounds.size.width * .6 && root.bounds.size.height >= root.window.bounds.size.height * .45) {
         MGRemember(root);
         root.backgroundColor = showWallpaper ? UIColor.clearColor : MGBackgroundColor();
         if (showWallpaper) {
+            root.opaque = NO;
+            root.layer.opaque = NO;
             for (UIView *anc = root.superview; anc && anc != root.window; anc = anc.superview) {
                 if (MGProtectedChrome(anc)) continue;
                 MGSoftenSurface(anc);
             }
         }
     }
-    NSMutableArray *queue = [root.subviews mutableCopy];
-    for (NSUInteger i = 0; i < queue.count && i < 320; i++) {
-        UIView *view = queue[i];
-        if (view.hidden || view.alpha < .01) continue;
-        if ([view isKindOfClass:[UINavigationBar class]] || [view isKindOfClass:[UITabBar class]] || [view isKindOfClass:[UIToolbar class]]) { MGStyleBar(view); continue; }
-        if (MGProtectedChrome(view) || [view isKindOfClass:[UIImageView class]]) continue;
-        if ([view isKindOfClass:[UIButton class]]) { MGStyleHostControl(view); continue; }
-        if ([view isKindOfClass:[UILabel class]]) { MGStyleHostControl(view); continue; }
-        MGSoftenSurface(view);
-        if (showWallpaper) MGSoftenDarkGradients(view);
-        if (queue.count < 420) [queue addObjectsFromArray:view.subviews];
+    MGSweepHostSubtree(root, showWallpaper, YES);
+}
+
+void MGStyleHostControllerLayout(UIViewController *controller) {
+    if (!MGHasCustomBackground() || !NSThread.isMainThread) return;
+    if (!MGSpotifyController(controller) || MGIsPresentedController(controller) || MGIsFullScreenNowPlayingController(controller)) return;
+    UIView *root = controller.view;
+    if (!root.window) return;
+    // Fast stamp: only re-sweep when subview count or theme generation changes (zero work on steady scroll frames).
+    NSUInteger subCount = root.subviews.count;
+    for (UIView *sub in root.subviews) subCount += sub.subviews.count;
+    NSUInteger stamp = (MGThemeGeneration << 16) ^ subCount;
+    if ([objc_getAssociatedObject(controller, &MGLayoutStampKey) unsignedIntegerValue] == stamp) return;
+    objc_setAssociatedObject(controller, &MGLayoutStampKey, @(stamp), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    MGSoftenSurface(root);
+    for (UIView *anc = root.superview; anc && anc != root.window; anc = anc.superview) {
+        if (MGProtectedChrome(anc)) continue;
+        MGSoftenSurface(anc);
     }
+    MGSweepHostSubtree(root, YES, NO);
 }
 
 static void MGRestoreBar(UIView *bar) {
@@ -993,6 +1391,7 @@ void MGConfigureNavigationAppearance(UINavigationController *controller) {
         return;
     }
     ++MGThemeGeneration;
+    MGEnableLiquidGlassRuntime();
     for (UIWindow *window in MGWindows.allObjects) MGUpdateWindowWallpaper(window);
     for (CALayer *grad in MGGradients.allObjects) {
         NSNumber *orig = objc_getAssociatedObject(grad, &MGGradientOpacityKey);
@@ -1003,6 +1402,7 @@ void MGConfigureNavigationAppearance(UINavigationController *controller) {
     }
     for (UIView *view in MGViews.allObjects) MGRestore(view);
     for (UIView *bar in MGBars.allObjects) { MGRestoreBar(bar); MGStyleBar(bar); }
+    for (UIViewController *mc in MGMiniContainers.allObjects) if (mc.isViewLoaded && mc.view.window) MGStyleSpotifyMiniPlayerContainer(mc);
     for (UIView *mini in MGMiniPlayers.allObjects) if (mini.window) MGStyleSpotifyMiniPlayer(mini);
     for (UIView *root in MGRoots.allObjects) if (root.window) MGInstallGlass(root);
     for (UIViewController *controller in MGControllers.allObjects) if (controller.view.window) MGStyleHostController(controller);
@@ -1010,6 +1410,16 @@ void MGConfigureNavigationAppearance(UINavigationController *controller) {
         MGVisualState *state = objc_getAssociatedObject(view, &MGStateKey);
         if (state.ownsButtonConfiguration) MGStyleButton((UIButton *)view); else MGStyleHostControl(view);
     }
+}
+- (void)didBecomeActive:(NSNotification *)notification {
+    (void)notification;
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self didBecomeActive:nil]; });
+        return;
+    }
+    MGEnableLiquidGlassRuntime();
+    for (UIWindow *window in MGWindows.allObjects) MGUpdateWindowWallpaper(window);
+    for (UIViewController *mc in MGMiniContainers.allObjects) if (mc.isViewLoaded && mc.view.window) MGStyleSpotifyMiniPlayerContainer(mc);
 }
 @end
 
@@ -1021,6 +1431,7 @@ void MGStartGlassObservers(void) {
         MGRoots = [NSHashTable weakObjectsHashTable];
         MGBars = [NSHashTable weakObjectsHashTable];
         MGMiniPlayers = [NSHashTable weakObjectsHashTable];
+        MGMiniContainers = [NSHashTable weakObjectsHashTable];
         MGGradients = [NSHashTable weakObjectsHashTable];
         MGControllers = [NSHashTable weakObjectsHashTable];
         MGWindows = [NSHashTable weakObjectsHashTable];
@@ -1029,5 +1440,6 @@ void MGStartGlassObservers(void) {
         [center addObserver:observer selector:@selector(refresh:) name:MGSettingsDidChangeNotification object:nil];
         [center addObserver:observer selector:@selector(refresh:) name:UIAccessibilityReduceTransparencyStatusDidChangeNotification object:nil];
         [center addObserver:observer selector:@selector(refresh:) name:NSProcessInfoPowerStateDidChangeNotification object:nil];
+        [center addObserver:observer selector:@selector(didBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
     });
 }

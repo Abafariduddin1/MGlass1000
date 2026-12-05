@@ -19,7 +19,7 @@ static NSUserDefaults *MGDefaults(void) {
           @"singleCover": @YES, @"cropMargins": @NO, @"adaptiveFit": @YES, @"grayscale": @NO, @"sharpen": @NO,
           @"lowMemory": @NO, @"amoled": @YES, @"askBookmark": @YES, @"glass": @YES,
           @"floatingFallback": @YES, @"bookmarks": @[], @"theme":@"spotify", @"accentHex":@"1ED760",
-          @"backgroundHex":@"000000", @"textHex":@"FFFFFF", @"backgroundDim":@0.45, @"glassStyle":@"clear",
+          @"backgroundHex":@"000000", @"textHex":@"FFFFFF", @"backgroundDim":@0.45, @"glassStyle":@"adaptive",
           @"glassButtons":@YES, @"hostText":@YES, @"roundness":@"20", @"dockPosition":@"besideCreate",
           @"epubFontSize":@"18", @"epubFont":@"serif"}];
     });
@@ -58,7 +58,7 @@ static NSUserDefaults *MGDefaults(void) {
 }
 - (BOOL)applyAppearance:(NSDictionary *)appearance {
     if (![appearance isKindOfClass:[NSDictionary class]]) return NO;
-    NSDictionary *choices = @{@"theme":@[@"spotify", @"midnight", @"ocean", @"rose", @"pearl", @"custom"], @"glassStyle":@[@"regular", @"clear"], @"roundness":@[@"8", @"14", @"20", @"28"]};
+    NSDictionary *choices = @{@"theme":@[@"spotify", @"midnight", @"ocean", @"rose", @"pearl", @"custom"], @"glassStyle":@[@"adaptive", @"regular", @"clear"], @"roundness":@[@"8", @"14", @"20", @"28"]};
     for (NSString *key in appearance) {
         id value = appearance[key];
         if (![self.appearance.allKeys containsObject:key]) return NO;
@@ -89,7 +89,7 @@ static NSDictionary *MGChoice(NSString *key, NSString *title, NSArray *values, N
         @{@"key":@"backgroundImage", @"title":@"Custom background photo", @"kind":@"photo"},
         @{@"key":@"backgroundDim", @"title":@"Background dim", @"kind":@"slider"},
         @{@"key":@"glass", @"title":@"Glass across Spotify and Manga"},
-        MGChoice(@"glassStyle", @"Glass material", @[@"clear", @"regular"], @[@"Clear (Liquid)", @"Frosted (Regular)"]),
+        MGChoice(@"glassStyle", @"Glass material", @[@"adaptive", @"clear"], @[@"Adaptive (Apple Music)", @"Clear (Ultra-transparent)"]),
         @{@"key":@"glassButtons", @"title":@"Glass buttons"}, @{@"key":@"hostText", @"title":@"Match Spotify text to theme"},
         MGChoice(@"roundness", @"Corner shape", @[@"8", @"14", @"20", @"28"], @[@"Soft", @"Rounded", @"Pill", @"Very round"]),
         @{@"key":@"copyTheme", @"title":@"Copy theme", @"kind":@"action"}, @{@"key":@"importTheme", @"title":@"Paste theme", @"kind":@"action"}],
@@ -116,8 +116,9 @@ static NSDictionary *MGChoice(NSString *key, NSString *title, NSArray *values, N
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section { (void)tableView; return @[@"Spotify and Manga appearance", @"Reading", @"Manga image and memory", @"Bookmarks and dock"][(NSUInteger)section]; }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     (void)tableView;
+    NSString *glassFooter = [NSString stringWithFormat:@"%@\n\nNative iOS 26 Liquid Glass automatically drops to a low-power style in Low Power Mode. Custom background photos are resized once to screen size for zero extra battery drain.", MGGlassDiagnosticsSummary()];
     NSString *dockFooter = [@"The dock adapter replaces Spotify's original tab bar while preserving its actions. If its tabs cannot be identified, the fallback appears instead. Bookmarks are saved when you choose.\n\n" stringByAppendingString:MGInstalledBuildDisplay()];
-    return @[@"Native iOS 26 Liquid Glass automatically drops to a low-power translucent style in Low Power Mode. Custom background photos are resized once to screen size for zero extra battery drain.",
+    return @[glassFooter,
       @"EPUBs use their own chapter order. Font settings apply to reflowable books; fixed layouts keep their design.", @"Normal mode keeps full reader quality. Lower memory is optional. Filters apply to the adaptive manga view.", dockFooter][(NSUInteger)section];
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
@@ -125,7 +126,9 @@ static NSDictionary *MGChoice(NSString *key, NSString *title, NSArray *values, N
     cell.textLabel.text = row[@"title"]; cell.textLabel.textColor = MGTextColor(); cell.textLabel.numberOfLines = 2; cell.backgroundColor = MGSurfaceColor();
     NSString *key = row[@"key"], *kind = row[@"kind"];
     if ([kind isEqualToString:@"choice"]) {
-        NSString *value = [[MGSettings shared] text:key]; NSUInteger index = [row[@"values"] indexOfObject:value ?: @""]; cell.detailTextLabel.text = index == NSNotFound ? value : row[@"labels"][index]; cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        NSString *value = [[MGSettings shared] text:key];
+        if ([key isEqualToString:@"glassStyle"] && [value isEqualToString:@"regular"]) value = @"adaptive";
+        NSUInteger index = [row[@"values"] indexOfObject:value ?: @""]; cell.detailTextLabel.text = index == NSNotFound ? value : row[@"labels"][index]; cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     } else if ([kind isEqualToString:@"color"]) {
         cell.detailTextLabel.text = MGHexForColor([key isEqualToString:@"accentHex"] ? MGAccentColor() : [key isEqualToString:@"backgroundHex"] ? MGBackgroundColor() : MGTextColor()); cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     } else if ([kind isEqualToString:@"photo"]) {
