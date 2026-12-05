@@ -13,7 +13,7 @@ python3 - "$source_path" <<'PY'
 import sys
 data = open(sys.argv[1], 'rb').read()
 needles = [
-    'MangaGlass 3.9.0',
+    'MangaGlass 3.9.1',
     'UIDesignRequiresCompatibility',
     'MGSystemTabBar',
     'configurationWithUniformRadius:',
@@ -25,7 +25,7 @@ missing = [n for n in needles if n.encode('utf-8') not in data and n.encode('utf
 if missing:
     sys.stderr.write(f"Missing expected binary strings: {missing}\n")
     sys.exit(1)
-print(f"Verified arm64 dylib ({len(data)} bytes) contains all {len(needles)} 3.9.0 Liquid Glass hooks.")
+print(f"Verified arm64 dylib ({len(data)} bytes) contains all {len(needles)} 3.9.1 Liquid Glass hooks.")
 PY
 mkdir -p output
 cp "$source_path" output/MangaGlass.dylib

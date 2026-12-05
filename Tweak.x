@@ -143,7 +143,7 @@
 #define MG_STRINGIFY_RAW(x) #x
 #define MG_STRINGIFY(x) MG_STRINGIFY_RAW(x)
 static char MGDockCoordinatorKey, MGHomeFooterKey, MGConcealedDockKey, MGTrackMenuBarKey;
-NSString *MGInstalledBuildDisplay(void) { return @"MangaGlass 3.9.0 · " @MG_STRINGIFY(MG_BUILD_SHA); }
+NSString *MGInstalledBuildDisplay(void) { return @"MangaGlass 3.9.1 · " @MG_STRINGIFY(MG_BUILD_SHA); }
 
 static void MGPlaceVersionFooter(UIScrollView *scroll) {
     UILabel *label=objc_getAssociatedObject(scroll,&MGHomeFooterKey);

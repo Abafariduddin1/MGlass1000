@@ -704,6 +704,7 @@ static BOOL MGIsSpotifyMiniPlayerClass(NSString *lower) {
 static BOOL MGProtectedChrome(UIView *view) {
     for (NSUInteger depth = 0; view && depth < 24; depth++, view = view.superview) {
         if ([view.accessibilityIdentifier hasPrefix:@"mg."]) return YES;
+        if (objc_getAssociatedObject(view, &MGMiniRootKey) || objc_getAssociatedObject(view, &MGMiniCardKey)) return YES;
         NSString *name = NSStringFromClass(view.class).lowercaseString;
         if ([view isKindOfClass:[UINavigationBar class]] || [view isKindOfClass:[UITabBar class]] ||
             [view isKindOfClass:[UIToolbar class]] || [view isKindOfClass:[UIVisualEffectView class]] ||
@@ -851,8 +852,9 @@ BOOL MGShouldClearLayerColor(CALayer *layer, CGColorRef color) {
             UIView *view = (UIView *)del;
             if (view.layer == layer && MGIsInsideMiniPlayer(view)) {
                 CGSize sz = view.bounds.size;
-                // Keep progress bar (height <= 4), small dots/avatars, images, labels, and compact controls.
-                BOOL keep = [view isKindOfClass:UIImageView.class] || [view isKindOfClass:UILabel.class] ||
+                // Keep progress bar (height <= 4), small dots/avatars, square artwork, images, labels, and compact controls.
+                BOOL isArtwork = (sz.width >= 28 && sz.width <= 56 && fabs(sz.width - sz.height) <= 2.0 && ![view isKindOfClass:UIControl.class]);
+                BOOL keep = isArtwork || [view isKindOfClass:UIImageView.class] || [view isKindOfClass:UILabel.class] ||
                     ([view isKindOfClass:UIControl.class] && sz.width > 0 && sz.width <= 100) ||
                     (sz.height > 0 && sz.height <= 4.5) ||
                     (sz.width > 0 && sz.width <= 32 && sz.height > 0 && sz.height <= 32);
@@ -978,6 +980,16 @@ static UIView *MGFindMiniPlayerCard(UIView *host) {
 static void MGStripMiniPlayerCard(UIView *view, UIView *card) {
     if (!view || [view isKindOfClass:UIVisualEffectView.class] || [view.accessibilityIdentifier hasPrefix:@"mg."]) return;
     CGSize sz = view.bounds.size;
+    // Preserve & round square artwork on the leading third of the mini-player capsule.
+    if (view != card && sz.width >= 28 && sz.width <= 56 && fabs(sz.width - sz.height) <= 2.0 && ![view isKindOfClass:UIControl.class]) {
+        CGRect inCard = [view convertRect:view.bounds toView:card];
+        if (CGRectGetMinX(inCard) < CGRectGetWidth(card.bounds) * 0.35) {
+            view.layer.cornerRadius = 10;
+            view.layer.cornerCurve = kCACornerCurveContinuous;
+            view.clipsToBounds = YES;
+            return;
+        }
+    }
     BOOL isProgress = (sz.height > 0 && sz.height <= 4.5);
     BOOL isTiny = (sz.width > 0 && sz.width <= 32 && sz.height > 0 && sz.height <= 32);
     BOOL isContent = [view isKindOfClass:UIImageView.class] || [view isKindOfClass:UILabel.class] ||
@@ -995,15 +1007,6 @@ static void MGStripMiniPlayerCard(UIView *view, UIView *card) {
         }
         for (CALayer *sub in view.layer.sublayers) {
             if ([sub isKindOfClass:CAGradientLayer.class]) sub.hidden = YES;
-        }
-    }
-    // Round square artwork neatly inside the capsule (Apple Music look).
-    if (view != card && sz.width >= 30 && sz.width <= 54 && fabs(sz.width - sz.height) <= 2.0 && ![view isKindOfClass:UIControl.class]) {
-        CGRect inCard = [view convertRect:view.bounds toView:card];
-        if (CGRectGetMinX(inCard) < CGRectGetWidth(card.bounds) * 0.35) {
-            view.layer.cornerRadius = 10;
-            view.layer.cornerCurve = kCACornerCurveContinuous;
-            view.clipsToBounds = YES;
         }
     }
     for (UIView *sub in view.subviews) MGStripMiniPlayerCard(sub, card);

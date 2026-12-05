@@ -65,7 +65,7 @@ BUNDLE_ID="com.spotify.client.mangaglass-sim"
 APP_DATA="$(xcrun simctl get_app_container "$UDID" "$BUNDLE_ID" data)"
 APP_DOCS="$APP_DATA/Documents"
 mkdir -p "$APP_DOCS"
-rm -f "$APP_DOCS"/stage*.ready "$APP_DOCS"/report.json "$OUT_DIR"/*.png "$OUT_DIR"/report.json
+rm -f "$APP_DOCS"/stage*.ready "$APP_DOCS"/stage*.done "$APP_DOCS"/report.json "$OUT_DIR"/*.png "$OUT_DIR"/report.json
 
 echo "==> Launching MangaGlassSim on simulator (docs: $APP_DOCS)..."
 xcrun simctl launch "$UDID" "$BUNDLE_ID"
@@ -89,10 +89,12 @@ wait_for() {
 wait_for "$APP_DOCS/stage1.ready" 30
 xcrun simctl io "$UDID" screenshot "$OUT_DIR/01-home-glass.png"
 echo "Captured 01-home-glass.png"
+touch "$APP_DOCS/stage1.done"
 
 wait_for "$APP_DOCS/stage2.ready" 30
 xcrun simctl io "$UDID" screenshot "$OUT_DIR/02-scrolled-library.png"
 echo "Captured 02-scrolled-library.png"
+touch "$APP_DOCS/stage2.done"
 
 wait_for "$APP_DOCS/stage3.ready" 30
 xcrun simctl io "$UDID" screenshot "$OUT_DIR/03-settings-diag.png"

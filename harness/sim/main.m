@@ -443,57 +443,69 @@ static BOOL MGViewTreeHasClassContaining(UIView *root, NSString *substr) {
     void (^writeMarker)(NSString *) = ^(NSString *name) {
         [@"ok" writeToFile:[outDir stringByAppendingPathComponent:name] atomically:YES encoding:NSUTF8StringEncoding error:nil];
     };
-
-    // Stage 1: Initial Liquid Glass Home + Capsule Mini-Player + Native iOS 26 UITabBar (after SpringBoard zoom finishes).
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        writeMarker(@"stage1.ready");
-    });
-
-    // Stage 2: Scroll down & trigger Spotify's dynamic black header/cell/mini-player repaints.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [self.homeVC simulateScrollAndRepaint];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            // Collect runtime verification report.
-            UIView *miniGlass = nil;
-            for (UIView *sub in self.homeVC.miniVC.view.subviews) {
-                if ([sub.accessibilityIdentifier isEqualToString:@"mg.spotifyMiniGlass"]) miniGlass = sub;
+    void (^waitForDone)(NSString *, void (^)(void)) = ^(NSString *name, void (^then)(void)) {
+        NSString *path = [outDir stringByAppendingPathComponent:name];
+        __block void (^poll)(void);
+        __weak __block void (^weakPoll)(void);
+        poll = ^{
+            if ([NSFileManager.defaultManager fileExistsAtPath:path]) {
+                then();
+                return;
             }
-            UIVisualEffectView *miniVev = [miniGlass isKindOfClass:UIVisualEffectView.class] ? (UIVisualEffectView *)miniGlass : nil;
-            UICollectionViewCell *anyCell = self.homeVC.collectionView.visibleCells.firstObject;
-            SPTMockRowCell *rowCell = [anyCell isKindOfClass:SPTMockRowCell.class] ? (SPTMockRowCell *)anyCell : nil;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), weakPoll);
+        };
+        weakPoll = poll;
+        poll();
+    };
 
-            NSDictionary *report = @{
-                @"iosVersion": UIDevice.currentDevice.systemVersion ?: @"",
-                @"plistPatched": @(MGLiquidGlassPlistPatched()),
-                @"infoPlistValue": [NSBundle.mainBundle objectForInfoDictionaryKey:@"UIDesignRequiresCompatibility"] ?: @"nil",
-                @"useNativeLiquidGlass": @(MGUseNativeLiquidGlass()),
-                @"diagnostics": MGGlassDiagnosticsSummary(),
-                @"mainTabBarFrame": NSStringFromCGRect(self.homeVC.mainTabBar.frame),
-                @"searchTabBarFrame": NSStringFromCGRect(self.homeVC.searchTabBar.frame),
-                @"mainTabBarHasPlatter": @(MGViewTreeHasClassContaining(self.homeVC.mainTabBar, @"Platter") || MGViewTreeHasClassContaining(self.homeVC.mainTabBar, @"Glass") || MGViewTreeHasClassContaining(self.homeVC.mainTabBar, @"Liquid")),
-                @"miniGlassEffectClass": miniVev.effect ? NSStringFromClass(miniVev.effect.class) : @"nil",
-                @"miniGlassFrame": miniVev ? NSStringFromCGRect(miniVev.frame) : @"nil",
-                @"miniCardLayerBgIsNull": @(self.homeVC.miniVC.paintedCard.layer.backgroundColor == NULL),
-                @"scrolledHeaderLayerBgIsNull": @(self.homeVC.stickyHeader.layer.backgroundColor == NULL),
-                @"libraryWrapperLayerBgIsNull": @(self.homeVC.libraryWrapper.layer.backgroundColor == NULL),
-                @"libraryCellLayerBgIsNull": @(rowCell ? (rowCell.innerWrapper.layer.backgroundColor == NULL) : NO),
-            };
-            NSData *json = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:nil];
-            [json writeToFile:[outDir stringByAppendingPathComponent:@"report.json"] atomically:YES];
-            writeMarker(@"stage2.ready");
-        });
-    });
+    // Stage 1: Initial Liquid Glass Home + Capsule Mini-Player + Native iOS 26 UITabBar.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        writeMarker(@"stage1.ready");
+        waitForDone(@"stage1.done", ^{
+            // Stage 2: Scroll down & trigger Spotify's dynamic black header/cell/mini-player repaints.
+            [self.homeVC simulateScrollAndRepaint];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                UIView *miniGlass = nil;
+                for (UIView *sub in self.homeVC.miniVC.view.subviews) {
+                    if ([sub.accessibilityIdentifier isEqualToString:@"mg.spotifyMiniGlass"]) miniGlass = sub;
+                }
+                UIVisualEffectView *miniVev = [miniGlass isKindOfClass:UIVisualEffectView.class] ? (UIVisualEffectView *)miniGlass : nil;
+                UICollectionViewCell *anyCell = self.homeVC.collectionView.visibleCells.firstObject;
+                SPTMockRowCell *rowCell = [anyCell isKindOfClass:SPTMockRowCell.class] ? (SPTMockRowCell *)anyCell : nil;
 
-    // Stage 3: Present MangaGlass Settings to verify live diagnostics UI.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        MGSettingsViewController *settings = [[MGSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:settings];
-        MGConfigureNavigationAppearance(nav);
-        [self.homeVC presentViewController:nav animated:NO completion:^{
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                writeMarker(@"stage3.ready");
+                NSDictionary *report = @{
+                    @"iosVersion": UIDevice.currentDevice.systemVersion ?: @"",
+                    @"plistPatched": @(MGLiquidGlassPlistPatched()),
+                    @"infoPlistValue": [NSBundle.mainBundle objectForInfoDictionaryKey:@"UIDesignRequiresCompatibility"] ?: @"nil",
+                    @"useNativeLiquidGlass": @(MGUseNativeLiquidGlass()),
+                    @"diagnostics": MGGlassDiagnosticsSummary(),
+                    @"mainTabBarFrame": NSStringFromCGRect(self.homeVC.mainTabBar.frame),
+                    @"searchTabBarFrame": NSStringFromCGRect(self.homeVC.searchTabBar.frame),
+                    @"mainTabBarHasPlatter": @(MGViewTreeHasClassContaining(self.homeVC.mainTabBar, @"Platter") || MGViewTreeHasClassContaining(self.homeVC.mainTabBar, @"Glass") || MGViewTreeHasClassContaining(self.homeVC.mainTabBar, @"Liquid")),
+                    @"miniGlassEffectClass": miniVev.effect ? NSStringFromClass(miniVev.effect.class) : @"nil",
+                    @"miniGlassFrame": miniVev ? NSStringFromCGRect(miniVev.frame) : @"nil",
+                    @"miniCardLayerBgIsNull": @(self.homeVC.miniVC.paintedCard.layer.backgroundColor == NULL),
+                    @"scrolledHeaderLayerBgIsNull": @(self.homeVC.stickyHeader.layer.backgroundColor == NULL),
+                    @"libraryWrapperLayerBgIsNull": @(self.homeVC.libraryWrapper.layer.backgroundColor == NULL),
+                    @"libraryCellLayerBgIsNull": @(rowCell ? (rowCell.innerWrapper.layer.backgroundColor == NULL) : NO),
+                };
+                NSData *json = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:nil];
+                [json writeToFile:[outDir stringByAppendingPathComponent:@"report.json"] atomically:YES];
+                writeMarker(@"stage2.ready");
+
+                waitForDone(@"stage2.done", ^{
+                    // Stage 3: Present MangaGlass Settings to verify live diagnostics UI.
+                    MGSettingsViewController *settings = [[MGSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+                    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:settings];
+                    MGConfigureNavigationAppearance(nav);
+                    [self.homeVC presentViewController:nav animated:NO completion:^{
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            writeMarker(@"stage3.ready");
+                        });
+                    }];
+                });
             });
-        }];
+        });
     });
 }
 @end
