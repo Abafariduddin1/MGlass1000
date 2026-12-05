@@ -410,6 +410,7 @@ static BOOL MGViewTreeHasClassContaining(UIView *root, NSString *substr) {
 @interface MGSimSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow *window;
 @property (nonatomic, strong) SPTMockHomeViewController *homeVC;
+@property (nonatomic) BOOL sequenceStarted;
 @end
 
 @implementation MGSimSceneDelegate
@@ -428,6 +429,12 @@ static BOOL MGViewTreeHasClassContaining(UIView *root, NSString *substr) {
     self.window.rootViewController = self.homeVC;
     [self.window makeKeyAndVisible];
     MGUpdateWindowWallpaper(self.window);
+}
+
+- (void)sceneDidBecomeActive:(UIScene *)scene {
+    (void)scene;
+    if (self.sequenceStarted) return;
+    self.sequenceStarted = YES;
 
     NSString *outDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     if (!outDir.length) return;
@@ -437,15 +444,15 @@ static BOOL MGViewTreeHasClassContaining(UIView *root, NSString *substr) {
         [@"ok" writeToFile:[outDir stringByAppendingPathComponent:name] atomically:YES encoding:NSUTF8StringEncoding error:nil];
     };
 
-    // Stage 1: Initial Liquid Glass Home + Capsule Mini-Player + Native iOS 26 UITabBar.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    // Stage 1: Initial Liquid Glass Home + Capsule Mini-Player + Native iOS 26 UITabBar (after SpringBoard zoom finishes).
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         writeMarker(@"stage1.ready");
     });
 
     // Stage 2: Scroll down & trigger Spotify's dynamic black header/cell/mini-player repaints.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self.homeVC simulateScrollAndRepaint];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             // Collect runtime verification report.
             UIView *miniGlass = nil;
             for (UIView *sub in self.homeVC.miniVC.view.subviews) {
@@ -478,12 +485,12 @@ static BOOL MGViewTreeHasClassContaining(UIView *root, NSString *substr) {
     });
 
     // Stage 3: Present MangaGlass Settings to verify live diagnostics UI.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         MGSettingsViewController *settings = [[MGSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:settings];
         MGConfigureNavigationAppearance(nav);
         [self.homeVC presentViewController:nav animated:NO completion:^{
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 writeMarker(@"stage3.ready");
             });
         }];

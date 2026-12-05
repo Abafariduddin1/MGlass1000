@@ -110,13 +110,14 @@ python3 - "$OUT_DIR/report.json" <<'PY'
 import json, sys
 r = json.load(open(sys.argv[1]))
 checks = [
-    ("plistPatched", r.get("plistPatched") is True),
-    ("useNativeLiquidGlass", r.get("useNativeLiquidGlass") is True),
+    ("plistPatched", bool(r.get("plistPatched"))),
+    ("useNativeLiquidGlass", bool(r.get("useNativeLiquidGlass"))),
+    ("mainTabBarHasPlatter", bool(r.get("mainTabBarHasPlatter"))),
     ("miniGlassEffectClass", "Glass" in str(r.get("miniGlassEffectClass", ""))),
-    ("miniCardLayerBgIsNull", r.get("miniCardLayerBgIsNull") is True),
-    ("scrolledHeaderLayerBgIsNull", r.get("scrolledHeaderLayerBgIsNull") is True),
-    ("libraryWrapperLayerBgIsNull", r.get("libraryWrapperLayerBgIsNull") is True),
-    ("libraryCellLayerBgIsNull", r.get("libraryCellLayerBgIsNull") is True),
+    ("miniCardLayerBgIsNull", bool(r.get("miniCardLayerBgIsNull"))),
+    ("scrolledHeaderLayerBgIsNull", bool(r.get("scrolledHeaderLayerBgIsNull"))),
+    ("libraryWrapperLayerBgIsNull", bool(r.get("libraryWrapperLayerBgIsNull"))),
+    ("libraryCellLayerBgIsNull", bool(r.get("libraryCellLayerBgIsNull"))),
 ]
 failed = [name for name, ok in checks if not ok]
 if failed:
