@@ -429,8 +429,9 @@ static BOOL MGViewTreeHasClassContaining(UIView *root, NSString *substr) {
     [self.window makeKeyAndVisible];
     MGUpdateWindowWallpaper(self.window);
 
-    NSString *outDir = NSProcessInfo.processInfo.environment[@"MG_SIM_OUT"];
+    NSString *outDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     if (!outDir.length) return;
+    [NSFileManager.defaultManager createDirectoryAtPath:outDir withIntermediateDirectories:YES attributes:nil error:nil];
 
     void (^writeMarker)(NSString *) = ^(NSString *name) {
         [@"ok" writeToFile:[outDir stringByAppendingPathComponent:name] atomically:YES encoding:NSUTF8StringEncoding error:nil];

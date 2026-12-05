@@ -7,6 +7,7 @@ BUILD_DIR="$(mktemp -d)"
 trap 'rm -rf "$BUILD_DIR"' EXIT
 
 mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 APP="$BUILD_DIR/MangaGlassSim.app"
 mkdir -p "$APP"
 cp "$ROOT/harness/sim/Info.plist" "$APP/Info.plist"
@@ -61,33 +62,43 @@ xcrun simctl ui "$UDID" appearance dark || true
 xcrun simctl install "$UDID" "$APP"
 
 BUNDLE_ID="com.spotify.client.mangaglass-sim"
-rm -f "$OUT_DIR"/stage*.ready "$OUT_DIR"/report.json "$OUT_DIR"/*.png
+APP_DATA="$(xcrun simctl get_app_container "$UDID" "$BUNDLE_ID" data)"
+APP_DOCS="$APP_DATA/Documents"
+mkdir -p "$APP_DOCS"
+rm -f "$APP_DOCS"/stage*.ready "$APP_DOCS"/report.json "$OUT_DIR"/*.png "$OUT_DIR"/report.json
 
-echo "==> Launching MangaGlassSim on simulator..."
-SIMCTL_CHILD_MG_SIM_OUT="$OUT_DIR" xcrun simctl launch "$UDID" "$BUNDLE_ID"
+echo "==> Launching MangaGlassSim on simulator (docs: $APP_DOCS)..."
+xcrun simctl launch "$UDID" "$BUNDLE_ID"
 
 wait_for() {
     local file="$1"
-    local max_wait="${2:-25}"
+    local max_wait="${2:-30}"
     local i=0
     while [[ ! -f "$file" && $i -lt $((max_wait * 4)) ]]; do
         sleep 0.25
         i=$((i + 1))
     done
-    [[ -f "$file" ]] || { echo "Timed out waiting for $file" >&2; exit 1; }
+    if [[ ! -f "$file" ]]; then
+        echo "Timed out waiting for $file" >&2
+        xcrun simctl io "$UDID" screenshot "$OUT_DIR/timeout-debug.png" || true
+        ls -la "$APP_DOCS" >&2 || true
+        exit 1
+    fi
 }
 
-wait_for "$OUT_DIR/stage1.ready" 25
+wait_for "$APP_DOCS/stage1.ready" 30
 xcrun simctl io "$UDID" screenshot "$OUT_DIR/01-home-glass.png"
 echo "Captured 01-home-glass.png"
 
-wait_for "$OUT_DIR/stage2.ready" 25
+wait_for "$APP_DOCS/stage2.ready" 30
 xcrun simctl io "$UDID" screenshot "$OUT_DIR/02-scrolled-library.png"
 echo "Captured 02-scrolled-library.png"
 
-wait_for "$OUT_DIR/stage3.ready" 25
+wait_for "$APP_DOCS/stage3.ready" 30
 xcrun simctl io "$UDID" screenshot "$OUT_DIR/03-settings-diag.png"
 echo "Captured 03-settings-diag.png"
+
+cp "$APP_DOCS/report.json" "$OUT_DIR/report.json"
 
 xcrun simctl terminate "$UDID" "$BUNDLE_ID" || true
 xcrun simctl shutdown "$UDID" || true
