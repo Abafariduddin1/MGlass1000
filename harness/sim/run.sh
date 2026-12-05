@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+OUT_DIR="${1:-$ROOT/sim-output}"
+BUILD_DIR="$(mktemp -d)"
+trap 'rm -rf "$BUILD_DIR"' EXIT
+
+mkdir -p "$OUT_DIR"
+APP="$BUILD_DIR/MangaGlassSim.app"
+mkdir -p "$APP"
+cp "$ROOT/harness/sim/Info.plist" "$APP/Info.plist"
+
+SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+ARCH="$(uname -m)"
+TARGET_TRIPLE="${ARCH}-apple-ios26.0-simulator"
+
+echo "==> Compiling MangaGlassSim ($TARGET_TRIPLE)..."
+xcrun --sdk iphonesimulator clang \
+    -target "$TARGET_TRIPLE" \
+    -isysroot "$SDK" \
+    -fobjc-arc -Wall -Wextra \
+    -I"$ROOT" \
+    "$ROOT/harness/sim/main.m" \
+    "$ROOT/MGGlass.m" \
+    "$ROOT/MGSettings.m" \
+    "$ROOT/MGColorPicker.m" \
+    -framework UIKit -framework Foundation -framework QuartzCore \
+    -framework CoreGraphics -framework ImageIO -framework PhotosUI \
+    -framework UniformTypeIdentifiers \
+    -o "$APP/MangaGlassSim"
+
+codesign --force --sign - "$APP"
+
+echo "==> Finding available iPhone simulator..."
+UDID="$(xcrun simctl list devices available -j | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+best = None
+for runtime, devs in data.get("devices", {}).items():
+    if "iOS" not in runtime:
+        continue
+    for d in devs:
+        if not d.get("isAvailable"):
+            continue
+        name = d.get("name", "")
+        if "iPhone" not in name:
+            continue
+        score = (1 if "Pro" in name else 0, runtime, name)
+        if best is None or score > best[0]:
+            best = (score, d["udid"], name, runtime)
+if not best:
+    sys.exit(1)
+print(best[1])
+sys.stderr.write(f"Selected simulator: {best[2]} ({best[3]}) [{best[1]}]\n")
+')"
+
+xcrun simctl boot "$UDID" || true
+xcrun simctl bootstatus "$UDID" -b
+xcrun simctl ui "$UDID" appearance dark || true
+xcrun simctl install "$UDID" "$APP"
+
+BUNDLE_ID="com.spotify.client.mangaglass-sim"
+rm -f "$OUT_DIR"/stage*.ready "$OUT_DIR"/report.json "$OUT_DIR"/*.png
+
+echo "==> Launching MangaGlassSim on simulator..."
+SIMCTL_CHILD_MG_SIM_OUT="$OUT_DIR" xcrun simctl launch "$UDID" "$BUNDLE_ID"
+
+wait_for() {
+    local file="$1"
+    local max_wait="${2:-25}"
+    local i=0
+    while [[ ! -f "$file" && $i -lt $((max_wait * 4)) ]]; do
+        sleep 0.25
+        i=$((i + 1))
+    done
+    [[ -f "$file" ]] || { echo "Timed out waiting for $file" >&2; exit 1; }
+}
+
+wait_for "$OUT_DIR/stage1.ready" 25
+xcrun simctl io "$UDID" screenshot "$OUT_DIR/01-home-glass.png"
+echo "Captured 01-home-glass.png"
+
+wait_for "$OUT_DIR/stage2.ready" 25
+xcrun simctl io "$UDID" screenshot "$OUT_DIR/02-scrolled-library.png"
+echo "Captured 02-scrolled-library.png"
+
+wait_for "$OUT_DIR/stage3.ready" 25
+xcrun simctl io "$UDID" screenshot "$OUT_DIR/03-settings-diag.png"
+echo "Captured 03-settings-diag.png"
+
+xcrun simctl terminate "$UDID" "$BUNDLE_ID" || true
+xcrun simctl shutdown "$UDID" || true
+
+echo "==> Runtime Verification Report:"
+cat "$OUT_DIR/report.json"
+
+python3 - "$OUT_DIR/report.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+checks = [
+    ("plistPatched", r.get("plistPatched") is True),
+    ("useNativeLiquidGlass", r.get("useNativeLiquidGlass") is True),
+    ("miniGlassEffectClass", "Glass" in str(r.get("miniGlassEffectClass", ""))),
+    ("miniCardLayerBgIsNull", r.get("miniCardLayerBgIsNull") is True),
+    ("scrolledHeaderLayerBgIsNull", r.get("scrolledHeaderLayerBgIsNull") is True),
+    ("libraryWrapperLayerBgIsNull", r.get("libraryWrapperLayerBgIsNull") is True),
+    ("libraryCellLayerBgIsNull", r.get("libraryCellLayerBgIsNull") is True),
+]
+failed = [name for name, ok in checks if not ok]
+if failed:
+    sys.stderr.write(f"FAILED SIMULATOR ASSERTIONS: {failed}\n")
+    sys.exit(1)
+print("ALL iOS 26 SIMULATOR ASSERTIONS PASSED!")
+PY
