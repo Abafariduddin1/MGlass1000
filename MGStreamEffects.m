@@ -1217,6 +1217,9 @@ void MGPauseSpotifyPlayback(void) {
 
 @implementation MGStreamController {
     NSTimer *_timer;
+    NSTimeInterval _timerInterval;
+    BOOL _started;
+    BOOL _backgrounded;
     nw_path_monitor_t _network;
     BOOL _isOffline;
     BOOL _localPlaying;
@@ -1244,11 +1247,58 @@ void MGPauseSpotifyPlayback(void) {
     return instance;
 }
 
+- (BOOL)needsBackgroundPolling {
+    if (_localPlaying || _previewEffects) return YES;
+    NSDictionary *saved = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"com.custom.mangaglass.trackEffects"];
+    return saved.count > 0;
+}
+
+- (void)updateTimerSchedule {
+    NSTimeInterval desired = 0;
+    NSTimeInterval tolerance = 0;
+    if (!_backgrounded) {
+        desired = 0.5;
+        tolerance = 0.1;
+    } else if ([self needsBackgroundPolling]) {
+        desired = 2.5;
+        tolerance = 0.75;
+    }
+    if (desired <= 0) {
+        if (_timer) {
+            [_timer invalidate];
+            _timer = nil;
+            _timerInterval = 0;
+        }
+        return;
+    }
+    if (_timer && fabs(_timerInterval - desired) < 0.01) return;
+    [_timer invalidate];
+    _timer = [NSTimer scheduledTimerWithTimeInterval:desired target:self selector:@selector(tick) userInfo:nil repeats:YES];
+    _timer.tolerance = tolerance;
+    _timerInterval = desired;
+}
+
+- (void)appDidEnterBackground:(NSNotification *)note {
+    (void)note;
+    _backgrounded = YES;
+    [self updateTimerSchedule];
+}
+
+- (void)appWillEnterForeground:(NSNotification *)note {
+    (void)note;
+    _backgrounded = NO;
+    [self updateTimerSchedule];
+    [self tick];
+}
+
 - (void)start {
-    if (_timer) return;
+    if (_started) return;
+    _started = YES;
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(localPlaybackChanged:) name:MGSongPlaybackChanged object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(effectsChanged:) name:MGTrackEffectsChanged object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(effectsChanged:) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(appDidEnterBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(appWillEnterForeground:) name:UIApplicationWillEnterForegroundNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reloadLocalSongs:) name:MGCapturedSongSaved object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reloadLocalSongs:) name:@"MGSongLibraryEdited" object:nil];
     [self reloadLocalSongs:nil];
@@ -1267,7 +1317,8 @@ void MGPauseSpotifyPlayback(void) {
     });
     nw_path_monitor_start(_network);
 
-    _timer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(tick) userInfo:nil repeats:YES];
+    _backgrounded = (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground);
+    [self updateTimerSchedule];
     [self tick];
 }
 
@@ -1276,7 +1327,10 @@ void MGPauseSpotifyPlayback(void) {
     __weak typeof(self) weakSelf = self;
     [MGSongStore.shared list:^(NSArray<NSDictionary *> *songs, NSError *error) {
         typeof(self) owner = weakSelf;
-        if (owner && !error && songs) owner->_cachedSongs = songs;
+        if (owner && !error && songs) {
+            owner->_cachedSongs = songs;
+            [owner syncEffects];
+        }
     }];
 }
 
@@ -1290,11 +1344,13 @@ void MGPauseSpotifyPlayback(void) {
     } else if (!nowLocal && _localPlaying) {
         _localPlaying = NO;
     }
+    [self updateTimerSchedule];
     [self syncEffects];
 }
 
 - (void)effectsChanged:(NSNotification *)note {
     (void)note;
+    [self updateTimerSchedule];
     [self syncEffects];
 }
 
@@ -1303,6 +1359,7 @@ void MGPauseSpotifyPlayback(void) {
     _previewTitle = [title copy];
     _previewArtist = [artist copy];
     _previewEffects = [effects copy];
+    [self updateTimerSchedule];
     [self syncEffects];
 }
 
@@ -1311,6 +1368,7 @@ void MGPauseSpotifyPlayback(void) {
     _previewTitle = nil;
     _previewArtist = nil;
     _previewEffects = nil;
+    [self updateTimerSchedule];
     [self syncEffects];
 }
 

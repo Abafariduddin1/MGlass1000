@@ -11,7 +11,7 @@ MangaGlass_CFLAGS = -Wall -Wextra
 MG_BUILD_SHA := $(shell git rev-parse --short HEAD 2>/dev/null || echo local)
 Tweak.x_CFLAGS = -DMG_BUILD_SHA=$(MG_BUILD_SHA)
 MangaGlass_OBJCFLAGS = -fobjc-arc
-MangaGlass_FRAMEWORKS = ReplayKit MediaPlayer Network AudioToolbox UIKit Foundation CoreGraphics QuartzCore PDFKit ImageIO CoreImage WebKit AVKit AVFoundation CoreMedia QuickLook UniformTypeIdentifiers
+MangaGlass_FRAMEWORKS = PhotosUI ReplayKit MediaPlayer Network AudioToolbox UIKit Foundation CoreGraphics QuartzCore PDFKit ImageIO CoreImage WebKit AVKit AVFoundation CoreMedia QuickLook UniformTypeIdentifiers
 MangaGlass_LIBRARIES = z
 MangaGlass_LDFLAGS = -Wl,-headerpad_max_install_names
 

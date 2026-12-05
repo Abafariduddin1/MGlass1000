@@ -2,6 +2,8 @@
 #import "MGGlass.h"
 #import "MGColorPicker.h"
 #import "MGMusicViewController.h"
+#import <PhotosUI/PhotosUI.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <math.h>
 
 NSString * const MGSettingsDidChangeNotification = @"com.custom.mangaglass.settingsChanged";
@@ -17,8 +19,9 @@ static NSUserDefaults *MGDefaults(void) {
           @"singleCover": @YES, @"cropMargins": @NO, @"adaptiveFit": @YES, @"grayscale": @NO, @"sharpen": @NO,
           @"lowMemory": @NO, @"amoled": @YES, @"askBookmark": @YES, @"glass": @YES,
           @"floatingFallback": @YES, @"bookmarks": @[], @"theme":@"spotify", @"accentHex":@"1ED760",
-          @"backgroundHex":@"000000", @"textHex":@"FFFFFF", @"glassStyle":@"regular", @"glassButtons":@YES,
-          @"hostText":@YES, @"roundness":@"20", @"dockPosition":@"besideCreate", @"epubFontSize":@"18", @"epubFont":@"serif"}];
+          @"backgroundHex":@"000000", @"textHex":@"FFFFFF", @"backgroundDim":@0.45, @"glassStyle":@"regular",
+          @"glassButtons":@YES, @"hostText":@YES, @"roundness":@"20", @"dockPosition":@"besideCreate",
+          @"epubFontSize":@"18", @"epubFont":@"serif"}];
     });
     return defaults;
 }
@@ -36,6 +39,7 @@ static NSUserDefaults *MGDefaults(void) {
     CGFloat value = [MGDefaults() doubleForKey:key];
     if ([key isEqualToString:@"epubFontSize"]) return MIN(32, MAX(14, value));
     if ([key isEqualToString:@"roundness"]) return MIN(28, MAX(8, value));
+    if ([key isEqualToString:@"backgroundDim"]) return MIN(0.85, MAX(0.0, value));
     return value;
 }
 - (MGDirection)direction {
@@ -71,14 +75,19 @@ static NSUserDefaults *MGDefaults(void) {
 @end
 
 static NSDictionary *MGChoice(NSString *key, NSString *title, NSArray *values, NSArray *labels) { return @{@"key":key, @"title":title, @"kind":@"choice", @"values":values, @"labels":labels}; }
+@interface MGSettingsViewController () <PHPickerViewControllerDelegate>
+@end
 @implementation MGSettingsViewController {
     NSArray<NSArray<NSDictionary *> *> *_sections;
+    __weak UILabel *_dimLabel;
 }
 - (void)viewDidLoad {
     [super viewDidLoad]; self.title = @"MangaGlass Settings";
     _sections = @[
       @[MGChoice(@"theme", @"Theme", @[@"spotify", @"midnight", @"ocean", @"rose", @"pearl", @"custom"], @[@"Spotify", @"Midnight", @"Ocean", @"Rose", @"Pearl", @"Custom"]),
         @{@"key":@"accentHex", @"title":@"Custom accent", @"kind":@"color"}, @{@"key":@"backgroundHex", @"title":@"Custom background", @"kind":@"color"}, @{@"key":@"textHex", @"title":@"Custom text", @"kind":@"color"},
+        @{@"key":@"backgroundImage", @"title":@"Custom background photo", @"kind":@"photo"},
+        @{@"key":@"backgroundDim", @"title":@"Background dim", @"kind":@"slider"},
         @{@"key":@"glass", @"title":@"Glass across Spotify and Manga"},
         MGChoice(@"glassStyle", @"Glass material", @[@"regular", @"clear"], @[@"Regular", @"Clear"]),
         @{@"key":@"glassButtons", @"title":@"Glass buttons"}, @{@"key":@"hostText", @"title":@"Match Spotify text to theme"},
@@ -98,14 +107,17 @@ static NSDictionary *MGChoice(NSString *key, NSString *title, NSArray *values, N
 }
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
 - (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self.navigationController setNavigationBarHidden:NO animated:animated]; [self.navigationController setToolbarHidden:YES animated:animated]; self.navigationController.interactivePopGestureRecognizer.enabled = YES; }
-- (void)refresh:(NSNotification *)notification { (void)notification; self.view.backgroundColor = MGBackgroundColor(); MGInstallGlass(self.view); self.tableView.separatorColor = [MGTextColor() colorWithAlphaComponent:.12]; [self.tableView reloadData]; }
+- (void)refresh:(NSNotification *)notification {
+    if ([notification.userInfo[@"key"] isEqualToString:@"backgroundDim"]) return;
+    self.view.backgroundColor = MGBackgroundColor(); MGInstallGlass(self.view); self.tableView.separatorColor = [MGTextColor() colorWithAlphaComponent:.12]; [self.tableView reloadData];
+}
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { (void)tableView; return (NSInteger)_sections.count; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { (void)tableView; return (NSInteger)_sections[(NSUInteger)section].count; }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section { (void)tableView; return @[@"Spotify and Manga appearance", @"Reading", @"Manga image and memory", @"Bookmarks and dock"][(NSUInteger)section]; }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     (void)tableView;
     NSString *dockFooter = [@"The dock adapter replaces Spotify's original tab bar while preserving its actions. If its tabs cannot be identified, the fallback appears instead. Bookmarks are saved when you choose.\n\n" stringByAppendingString:MGInstalledBuildDisplay()];
-    return @[@"Custom colors select the Custom theme. Copy and paste themes as JSON. Native Liquid Glass needs iOS 26; earlier versions use a material fallback. Scrolling rows share the screen's material.",
+    return @[@"Native iOS 26 Liquid Glass automatically drops to a low-power translucent style in Low Power Mode. Custom background photos are resized once to screen size for zero extra battery drain.",
       @"EPUBs use their own chapter order. Font settings apply to reflowable books; fixed layouts keep their design.", @"Normal mode keeps full reader quality. Lower memory is optional. Filters apply to the adaptive manga view.", dockFooter][(NSUInteger)section];
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
@@ -114,12 +126,71 @@ static NSDictionary *MGChoice(NSString *key, NSString *title, NSArray *values, N
     NSString *key = row[@"key"], *kind = row[@"kind"];
     if ([kind isEqualToString:@"choice"]) {
         NSString *value = [[MGSettings shared] text:key]; NSUInteger index = [row[@"values"] indexOfObject:value ?: @""]; cell.detailTextLabel.text = index == NSNotFound ? value : row[@"labels"][index]; cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    } else if ([kind isEqualToString:@"color"]) { cell.detailTextLabel.text = MGHexForColor([key isEqualToString:@"accentHex"] ? MGAccentColor() : [key isEqualToString:@"backgroundHex"] ? MGBackgroundColor() : MGTextColor()); cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator; }
-    else if ([kind isEqualToString:@"action"]) { cell.textLabel.textColor = MGAccentColor(); }
-    else { UISwitch *toggle = [UISwitch new]; toggle.on = [[MGSettings shared] flag:key]; toggle.onTintColor = MGAccentColor(); toggle.accessibilityIdentifier = key; [toggle addTarget:self action:@selector(changed:) forControlEvents:UIControlEventValueChanged]; cell.accessoryView = toggle; cell.selectionStyle = UITableViewCellSelectionStyleNone; }
+    } else if ([kind isEqualToString:@"color"]) {
+        cell.detailTextLabel.text = MGHexForColor([key isEqualToString:@"accentHex"] ? MGAccentColor() : [key isEqualToString:@"backgroundHex"] ? MGBackgroundColor() : MGTextColor()); cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else if ([kind isEqualToString:@"photo"]) {
+        cell.detailTextLabel.text = MGHasCustomBackground() ? @"Active" : @"None";
+        cell.detailTextLabel.textColor = MGHasCustomBackground() ? MGAccentColor() : [MGTextColor() colorWithAlphaComponent:.55];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else if ([kind isEqualToString:@"slider"]) {
+        CGFloat dim = [[MGSettings shared] number:@"backgroundDim"];
+        cell.textLabel.text = [NSString stringWithFormat:@"Photo dim · %ld%%", (long)lround(dim * 100)];
+        _dimLabel = cell.textLabel;
+        UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 140, 32)];
+        slider.minimumValue = 0.0f; slider.maximumValue = 0.85f; slider.value = (float)dim;
+        slider.minimumTrackTintColor = MGAccentColor();
+        slider.accessibilityLabel = @"Background dim";
+        [slider addTarget:self action:@selector(dimSliderChanged:) forControlEvents:UIControlEventValueChanged];
+        [slider addTarget:self action:@selector(dimSliderEnded:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+        cell.accessoryView = slider;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    } else if ([kind isEqualToString:@"action"]) {
+        cell.textLabel.textColor = MGAccentColor();
+    } else {
+        UISwitch *toggle = [UISwitch new]; toggle.on = [[MGSettings shared] flag:key]; toggle.onTintColor = MGAccentColor(); toggle.accessibilityIdentifier = key; [toggle addTarget:self action:@selector(changed:) forControlEvents:UIControlEventValueChanged]; cell.accessoryView = toggle; cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    }
     return cell;
 }
 - (void)changed:(UISwitch *)sender { [[MGSettings shared] setValue:@(sender.on) forPreference:sender.accessibilityIdentifier]; }
+- (void)dimSliderChanged:(UISlider *)slider {
+    CGFloat dim = MIN(0.85, MAX(0.0, (CGFloat)slider.value));
+    _dimLabel.text = [NSString stringWithFormat:@"Photo dim · %ld%%", (long)lround(dim * 100)];
+    MGUpdateAllWallpaperDimming(dim);
+    if (!slider.tracking) [[MGSettings shared] setValue:@(dim) forPreference:@"backgroundDim"];
+}
+- (void)dimSliderEnded:(UISlider *)slider {
+    CGFloat dim = MIN(0.85, MAX(0.0, (CGFloat)slider.value));
+    [[MGSettings shared] setValue:@(dim) forPreference:@"backgroundDim"];
+    MGUpdateAllWallpaperDimming(dim);
+}
+- (void)openPhotoPicker {
+    PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
+    config.selectionLimit = 1;
+    config.filter = [PHPickerFilter imagesFilter];
+    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:config];
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    NSItemProvider *provider = results.firstObject.itemProvider;
+    __weak typeof(self) weakSelf = self;
+    [picker dismissViewControllerAnimated:YES completion:^{
+        if (!provider || ![provider hasItemConformingToTypeIdentifier:UTTypeImage.identifier]) return;
+        [provider loadDataRepresentationForTypeIdentifier:UTTypeImage.identifier completionHandler:^(NSData *data, NSError *error) {
+            NSError *saveError = error;
+            BOOL ok = data.length && MGSaveCustomBackgroundFromData(data, &saveError);
+            if (!ok) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    typeof(self) owner = weakSelf;
+                    if (!owner || owner.presentedViewController) return;
+                    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Background photo" message:saveError.localizedDescription ?: @"Could not load the selected photo." preferredStyle:UIAlertControllerStyleAlert];
+                    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                    [owner presentViewController:alert animated:YES completion:nil];
+                });
+            }
+        }];
+    }];
+}
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path {
     [tableView deselectRowAtIndexPath:path animated:YES]; NSDictionary *row = _sections[(NSUInteger)path.section][(NSUInteger)path.row]; NSString *key = row[@"key"], *kind = row[@"kind"];
     if ([kind isEqualToString:@"choice"]) {
@@ -130,6 +201,17 @@ static NSDictionary *MGChoice(NSString *key, NSString *title, NSArray *values, N
     }
     if ([kind isEqualToString:@"color"]) {
         [self.navigationController pushViewController:[[MGColorPickerViewController alloc] initWithPreference:key title:row[@"title"]] animated:YES]; return;
+    }
+    if ([kind isEqualToString:@"photo"]) {
+        if (!MGHasCustomBackground()) { [self openPhotoPicker]; return; }
+        UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"Custom background photo" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+        [menu addAction:[UIAlertAction actionWithTitle:@"Choose new photo" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) { [self openPhotoPicker]; }]];
+        [menu addAction:[UIAlertAction actionWithTitle:@"Remove background" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *a) { MGRemoveCustomBackground(); }]];
+        [menu addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+        menu.popoverPresentationController.sourceView = [tableView cellForRowAtIndexPath:path];
+        menu.popoverPresentationController.sourceRect = [tableView cellForRowAtIndexPath:path].bounds;
+        [self presentViewController:menu animated:YES completion:nil];
+        return;
     }
     if ([key isEqualToString:@"copyTheme"]) {
         NSData *data = [NSJSONSerialization dataWithJSONObject:[[MGSettings shared] appearance] options:NSJSONWritingPrettyPrinted error:nil]; UIPasteboard.generalPasteboard.string = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]; UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, @"Theme copied");
@@ -169,7 +251,7 @@ NSString *MGHexForColor(UIColor *color) {
     CGFloat red = 1, green = 1, blue = 1; [color getRed:&red green:&green blue:&blue alpha:NULL];
     return [NSString stringWithFormat:@"#%02X%02X%02X", (unsigned int)lround(red * 255), (unsigned int)lround(green * 255), (unsigned int)lround(blue * 255)];
 }
-BOOL MGIsAppearancePreference(NSString *key) { return !key || [@[@"theme", @"accentHex", @"backgroundHex", @"textHex", @"glass", @"glassStyle", @"glassButtons", @"hostText", @"roundness"] containsObject:key]; }
+BOOL MGIsAppearancePreference(NSString *key) { return !key || [@[@"theme", @"accentHex", @"backgroundHex", @"textHex", @"backgroundImage", @"glass", @"glassStyle", @"glassButtons", @"hostText", @"roundness"] containsObject:key]; }
 
 @implementation MGBookmarkStore
 + (NSArray<NSDictionary *> *)all {

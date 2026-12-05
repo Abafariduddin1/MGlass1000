@@ -591,6 +591,8 @@ static NSString *MGFormatTime(NSTimeInterval seconds) {
     [_stack addArrangedSubview:_streamStatus];
 
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(playbackChanged:) name:MGSongPlaybackChanged object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(appDidEnterBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(appWillEnterForeground:) name:UIApplicationWillEnterForegroundNotification object:nil];
     [self displaySong];
     [self refreshStreamStatus];
 }
@@ -599,21 +601,41 @@ static NSString *MGFormatTime(NSTimeInterval seconds) {
     [NSNotificationCenter.defaultCenter removeObserver:self];
     MGStreamEndPreview();
 }
-- (void)viewWillAppear:(BOOL)animated {
-    [super viewWillAppear:animated];
-    [self.navigationController setToolbarHidden:YES animated:animated];
-    [self refreshStreamStatus];
-    [self refreshScrubber];
+- (void)startStatusTimer {
+    if (_statusTimer || UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) return;
     __weak typeof(self) weakSelf = self;
     _statusTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(__unused NSTimer *t) {
         [weakSelf refreshScrubber];
         [weakSelf refreshStreamStatus];
     }];
+    _statusTimer.tolerance = 0.05;
+}
+- (void)stopStatusTimer {
+    [_statusTimer invalidate];
+    _statusTimer = nil;
+}
+- (void)appDidEnterBackground:(NSNotification *)note {
+    (void)note;
+    [self stopStatusTimer];
+}
+- (void)appWillEnterForeground:(NSNotification *)note {
+    (void)note;
+    if (self.isViewLoaded && self.view.window) {
+        [self refreshStreamStatus];
+        [self refreshScrubber];
+        [self startStatusTimer];
+    }
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self.navigationController setToolbarHidden:YES animated:animated];
+    [self refreshStreamStatus];
+    [self refreshScrubber];
+    [self startStatusTimer];
 }
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
-    [_statusTimer invalidate];
-    _statusTimer = nil;
+    [self stopStatusTimer];
     [self commitEffectsIfNeeded];
     MGStreamEndPreview();
 }
@@ -1010,6 +1032,34 @@ void MGShowPlaylistTrackEffects(UIWindow *window, NSString *track, NSString *tit
     hint.textColor = UIColor.secondaryLabelColor;
     hint.text = @"Start capture, then play a track or playlist from the beginning in Spotify. Songs missing up to 1.0 second still save cleanly into My Songs.";
     [stack addArrangedSubview:hint];
+
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(appDidEnterBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(appWillEnterForeground:) name:UIApplicationWillEnterForegroundNotification object:nil];
+}
+- (void)dealloc {
+    [_refresh invalidate];
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+- (void)startRefreshTimer {
+    if (_refresh || UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) return;
+    __weak typeof(self) weakSelf = self;
+    _refresh = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(__unused NSTimer *timer) { [weakSelf refresh]; }];
+    _refresh.tolerance = 0.1;
+}
+- (void)stopRefreshTimer {
+    [_refresh invalidate];
+    _refresh = nil;
+}
+- (void)appDidEnterBackground:(NSNotification *)note {
+    (void)note;
+    [self stopRefreshTimer];
+}
+- (void)appWillEnterForeground:(NSNotification *)note {
+    (void)note;
+    if (self.isViewLoaded && self.view.window) {
+        [self refresh];
+        [self startRefreshTimer];
+    }
 }
 - (void)silentChanged:(UISwitch *)sw { MGOfflineCapture.shared.silentMode = sw.on; [self refresh]; }
 - (void)wifiChanged:(UISwitch *)sw { MGOfflineCapture.shared.wifiOnly = sw.on; [self refresh]; }
@@ -1035,11 +1085,13 @@ void MGShowPlaylistTrackEffects(UIWindow *window, NSString *track, NSString *tit
     [self refresh];
 }
 - (void)viewWillAppear:(BOOL)animated {
-    [super viewWillAppear:animated]; [self refresh];
-    _refresh = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) { (void)timer; [self refresh]; }];
+    [super viewWillAppear:animated];
+    [self refresh];
+    [self startRefreshTimer];
 }
 - (void)viewWillDisappear:(BOOL)animated {
-    [super viewWillDisappear:animated]; [_refresh invalidate]; _refresh = nil;
+    [super viewWillDisappear:animated];
+    [self stopRefreshTimer];
 }
 @end
 
