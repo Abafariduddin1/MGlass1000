@@ -38,6 +38,11 @@ int main(int argc, const char *argv[]) {
         for (int i = 0; i < 20; i++) {
             CMSampleBufferRef sample = packet(i, i >= 10);
             [track append:sample]; CFRelease(sample);
+            if (track.failure || fabs(track.seconds - (i + 1) / 10.0) >= 0.001 ||
+                fabs(track.audible - (i >= 10 ? (i - 9) / 10.0 : 0)) >= 0.001) {
+                NSLog(@"Packet %d failure=%@ recorded=%.6f audible=%.6f", i, track.failure, track.seconds, track.audible);
+                return 1;
+            }
         }
         assert(!track.failure && fabs(track.seconds - 2) < 0.001 && fabs(track.audible - 1) < 0.001);
         CMSampleBufferRef jumped = packet(24, YES);

@@ -6,6 +6,105 @@ static NSError *MGSongError(NSString *message) {
 }
 static NSURL *MGMetadataURL(NSURL *folder) { return [folder URLByAppendingPathComponent:@"song.plist"]; }
 
+static NSString *const MGTrackEffectsDefaults = @"com.custom.mangaglass.trackEffects";
+NSString *const MGTrackEffectsChanged = @"com.custom.mangaglass.trackEffectsChanged";
+
+NSString *MGSpotifyTrackKey(id value) {
+    if ([value isKindOfClass:NSURL.class]) value=[value absoluteString];
+    else if (![value isKindOfClass:NSString.class] && [value respondsToSelector:@selector(absoluteString)]) value=[value absoluteString];
+    if (![value isKindOfClass:NSString.class]) return nil;
+    NSString *raw=value, *identifier=nil;
+    if ([raw hasPrefix:@"spotify:track:"]) identifier=[raw substringFromIndex:14];
+    else {
+        NSURLComponents *url=[NSURLComponents componentsWithString:raw];
+        if ([url.host.lowercaseString isEqual:@"open.spotify.com"] && [url.path hasPrefix:@"/track/"])
+            identifier=[url.path substringFromIndex:7];
+    }
+    NSCharacterSet *valid=[NSCharacterSet characterSetWithCharactersInString:@"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"];
+    if (identifier.length!=22 || [identifier rangeOfCharacterFromSet:valid.invertedSet].location!=NSNotFound) return nil;
+    return [@"spotify:track:" stringByAppendingString:identifier];
+}
+static BOOL MGMetadataMatches(NSString *left, NSString *right) {
+    if (!left.length || !right.length) return NO;
+    return [left compare:right options:NSCaseInsensitiveSearch|NSWidthInsensitiveSearch]==NSOrderedSame;
+}
+static NSString *MGPrimaryArtist(NSString *artist) {
+    if (![artist isKindOfClass:NSString.class] || !artist.length) return @"";
+    NSString *trimmed = [artist stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    for (NSString *sep in @[@",", @" & ", @" · ", @" feat.", @" ft."]) {
+        NSRange r = [trimmed rangeOfString:sep options:NSCaseInsensitiveSearch];
+        if (r.location != NSNotFound && r.location > 0) {
+            trimmed = [[trimmed substringToIndex:r.location] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        }
+    }
+    return trimmed;
+}
+static BOOL MGArtistMatches(NSString *left, NSString *right) {
+    if (MGMetadataMatches(left, right)) return YES;
+    NSString *a = MGPrimaryArtist(left), *b = MGPrimaryArtist(right);
+    return a.length > 0 && b.length > 0 && MGMetadataMatches(a, b);
+}
+NSDictionary *MGTrackEffectsFor(NSString *track, NSString *title, NSString *artist) {
+    NSDictionary *all=[NSUserDefaults.standardUserDefaults dictionaryForKey:MGTrackEffectsDefaults];
+    NSString *identifier=MGSpotifyTrackKey(track);
+    if (identifier && all[identifier]) return all[identifier];
+    if (!title.length) return nil;
+    NSDictionary *exact=nil;
+    BOOL exactAmbiguous=NO;
+    for (NSDictionary *entry in all.allValues) {
+        if (!MGMetadataMatches(entry[@"title"],title) || !MGMetadataMatches(entry[@"artist"],artist)) continue;
+        if (exact) { exactAmbiguous=YES; break; }
+        exact=entry;
+    }
+    if (exactAmbiguous) return nil;
+    if (exact) return exact;
+    if (!artist.length) return nil;
+    NSDictionary *primary=nil;
+    for (NSDictionary *entry in all.allValues) {
+        if (!MGMetadataMatches(entry[@"title"],title) || !MGArtistMatches(entry[@"artist"],artist)) continue;
+        if (primary) return nil;
+        primary=entry;
+    }
+    return primary;
+}
+void MGSaveTrackEffects(NSString *track, NSDictionary *song) {
+    NSString *title = [song[@"captureTitle"] isKindOfClass:NSString.class] && [song[@"captureTitle"] length]
+        ? song[@"captureTitle"] : ([song[@"title"] isKindOfClass:NSString.class] ? song[@"title"] : @"");
+    NSString *artist = [song[@"captureArtist"] isKindOfClass:NSString.class] && [song[@"captureArtist"] length]
+        ? song[@"captureArtist"] : ([song[@"artist"] isKindOfClass:NSString.class] ? song[@"artist"] : @"");
+    NSString *identifier=MGSpotifyTrackKey(track);
+    if (!identifier) {
+        if (!title.length) return;
+        identifier=[NSString stringWithFormat:@"meta:%@|%@", title.lowercaseString, artist.lowercaseString];
+    }
+    NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+    NSMutableDictionary *all=[[defaults dictionaryForKey:MGTrackEffectsDefaults] mutableCopy] ?: [NSMutableDictionary dictionary];
+    all[identifier]=@{@"title":title,
+        @"artist":artist, @"rate":song[@"rate"] ?: @1,
+        @"bass":song[@"bass"] ?: @0, @"eq":song[@"eq"] ?: @0};
+    [defaults setObject:all forKey:MGTrackEffectsDefaults];
+    void (^notify)(void) = ^{
+        [NSNotificationCenter.defaultCenter postNotificationName:MGTrackEffectsChanged object:nil userInfo:@{@"track":identifier}];
+    };
+    if (NSThread.isMainThread) notify();
+    else dispatch_async(dispatch_get_main_queue(), notify);
+}
+NSDictionary *MGFindCapturedTrack(NSArray<NSDictionary *> *songs, NSString *track, NSString *title, NSString *artist) {
+    NSString *identifier=MGSpotifyTrackKey(track);
+    NSDictionary *fallback=nil; BOOL ambiguous=NO;
+    for (NSDictionary *song in songs) {
+        NSString *captureKey=song[@"captureKey"];
+        if (!captureKey.length) continue;
+        NSString *captured=MGSpotifyTrackKey(captureKey);
+        if (identifier && [captured isEqual:identifier]) return song;
+        if (captured) continue;
+        if (!MGMetadataMatches(song[@"captureTitle"] ?: song[@"title"],title) ||
+            !MGMetadataMatches(song[@"captureArtist"] ?: song[@"artist"],artist)) continue;
+        ambiguous=fallback!=nil; fallback=song;
+    }
+    return ambiguous ? nil : fallback;
+}
+
 @implementation MGSongStore {
     NSURL *_directory;
     dispatch_queue_t _queue;
@@ -36,6 +135,7 @@ static NSURL *MGMetadataURL(NSURL *folder) { return [folder URLByAppendingPathCo
     if (![file isKindOfClass:NSString.class] || ![file.lastPathComponent isEqualToString:file] || ![file hasPrefix:@"audio."]) return nil;
     return [[self folder:song] URLByAppendingPathComponent:file];
 }
+- (NSURL *)orderURL { return [_directory URLByAppendingPathComponent:@"order.plist"]; }
 - (NSArray *)readList:(NSError **)error {
     NSFileManager *manager = NSFileManager.defaultManager;
     if (![manager createDirectoryAtURL:_directory withIntermediateDirectories:YES attributes:nil error:error]) return nil;
@@ -46,7 +146,18 @@ static NSURL *MGMetadataURL(NSURL *folder) { return [folder URLByAppendingPathCo
         NSDictionary *song = [NSDictionary dictionaryWithContentsOfURL:MGMetadataURL(folder) error:NULL];
         if ([song[@"id"] isEqual:folder.lastPathComponent] && [self audioURL:song] && [song[@"title"] isKindOfClass:NSString.class]) [songs addObject:song];
     }
+    NSArray<NSString *> *order = [NSArray arrayWithContentsOfURL:[self orderURL] error:NULL];
+    NSMutableDictionary<NSString *, NSNumber *> *positions = [NSMutableDictionary dictionary];
+    if ([order isKindOfClass:NSArray.class]) {
+        for (NSUInteger i = 0; i < order.count; i++) {
+            if ([order[i] isKindOfClass:NSString.class]) positions[order[i]] = @(i);
+        }
+    }
     [songs sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        NSNumber *posA = positions[a[@"id"]], *posB = positions[b[@"id"]];
+        if (posA && posB) return [posA compare:posB];
+        if (posA) return NSOrderedAscending;
+        if (posB) return NSOrderedDescending;
         return [a[@"title"] localizedStandardCompare:b[@"title"]];
     }];
     return songs;
@@ -90,7 +201,11 @@ static NSURL *MGMetadataURL(NSURL *folder) { return [folder URLByAppendingPathCo
         NSMutableDictionary *song = [@{@"id":identifier, @"file":file, @"title":title.length ? title : @"Untitled",
             @"artist":@"", @"album":@"", @"rate":@1, @"bass":@0} mutableCopy];
         if (details) {
+            song[@"captureTitle"]=details[@"title"] ?: @"";
+            song[@"captureArtist"]=details[@"artist"] ?: @"";
             for (NSString *key in @[@"captureKey", @"title", @"artist", @"album"]) if (details[key]) song[key] = details[key];
+            NSDictionary *effects=MGTrackEffectsFor(details[@"captureKey"],details[@"title"],details[@"artist"]);
+            for (NSString *key in @[@"rate",@"bass",@"eq"]) if (effects[key]) song[key]=effects[key];
             if (![staging setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:error]) return nil;
         }
         if (driveID.length) song[@"driveID"] = driveID;
@@ -131,7 +246,7 @@ static NSURL *MGMetadataURL(NSURL *folder) { return [folder URLByAppendingPathCo
         NSURL *folder = [self folder:snapshot];
         if (!folder) error = MGSongError(@"Song identity is missing.");
         else [snapshot writeToURL:MGMetadataURL(folder) error:&error];
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
+        dispatch_async(dispatch_get_main_queue(), ^{ if (!error) [NSNotificationCenter.defaultCenter postNotificationName:@"MGSongLibraryEdited" object:nil]; completion(error); });
     });
 }
 - (void)remove:(NSDictionary *)song completion:(void (^)(NSError *))completion {
@@ -140,7 +255,20 @@ static NSURL *MGMetadataURL(NSURL *folder) { return [folder URLByAppendingPathCo
         NSURL *folder = [self folder:song];
         if (!folder) error = MGSongError(@"Song identity is missing.");
         else [NSFileManager.defaultManager removeItemAtURL:folder error:&error];
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
+        dispatch_async(dispatch_get_main_queue(), ^{ if (!error) [NSNotificationCenter.defaultCenter postNotificationName:@"MGSongLibraryEdited" object:nil]; if (completion) completion(error); });
+    });
+}
+- (void)saveOrder:(NSArray<NSString *> *)songIDs completion:(void (^)(NSError *))completion {
+    NSArray<NSString *> *snapshot = [songIDs copy] ?: @[];
+    dispatch_async(_queue, ^{
+        NSError *error = nil;
+        if ([NSFileManager.defaultManager createDirectoryAtURL:self->_directory withIntermediateDirectories:YES attributes:nil error:&error]) {
+            [snapshot writeToURL:[self orderURL] error:&error];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!error) [NSNotificationCenter.defaultCenter postNotificationName:@"MGSongLibraryEdited" object:nil];
+            if (completion) completion(error);
+        });
     });
 }
 @end

@@ -9,6 +9,8 @@ cc -std=c11 -Wall -Wextra -Werror -pedantic MGSongEffects.c tests/song_effects_t
 "$test_dir/song_effects_test"
 cc -std=c11 -Wall -Wextra -Werror -pedantic MGCaptureRules.c tests/capture_rules_test.c -lm -o "$test_dir/capture_rules_test"
 "$test_dir/capture_rules_test"
+cc -std=c11 -Wall -Wextra -Werror -pedantic MGAudioDSP.c tests/audio_dsp_test.c -lm -o "$test_dir/audio_dsp_test"
+"$test_dir/audio_dsp_test"
 python3 tests/archive_test.py
 if [[ "$(uname -s)" == 'Darwin' ]]; then
     cc -std=c11 -c MGCaptureRules.c -o "$test_dir/rules.o"

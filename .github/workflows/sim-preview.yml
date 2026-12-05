@@ -1,0 +1,33 @@
+name: iOS 26 Simulator Visual Preview
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'MGGlass.*'
+      - 'MGSettings.*'
+      - 'Tweak.x'
+      - 'harness/sim/**'
+      - '.github/workflows/sim-preview.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sim-preview:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run iOS 26 Simulator visual harness
+        shell: bash
+        run: bash harness/sim/run.sh sim-output
+      - name: Upload screenshots and report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MangaGlass-Sim-Preview
+          path: |
+            sim-output/*.png
+            sim-output/report.json
+          if-no-files-found: warn

@@ -8,7 +8,7 @@ static NSError *MGCloudError(NSString *message, NSInteger code) {
 
 @implementation MGCloudClient {
     NSURLSession *_session;
-    NSURL *_cacheDirectory;
+    NSURL *_cacheDirectory, *_offlineDirectory;
     dispatch_queue_t _fileQueue;
 }
 + (instancetype)shared {
@@ -26,6 +26,10 @@ static NSError *MGCloudError(NSString *message, NSInteger code) {
         _session = [NSURLSession sessionWithConfiguration:configuration];
         _cacheDirectory = [[[NSFileManager defaultManager] URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject URLByAppendingPathComponent:@"MangaGlass" isDirectory:YES];
         [[NSFileManager defaultManager] createDirectoryAtURL:_cacheDirectory withIntermediateDirectories:YES attributes:nil error:nil];
+        NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
+        _offlineDirectory = [support URLByAppendingPathComponent:@"MangaGlass/OfflineBooks" isDirectory:YES];
+        if ([NSFileManager.defaultManager createDirectoryAtURL:_offlineDirectory withIntermediateDirectories:YES attributes:nil error:NULL])
+            [_offlineDirectory setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:NULL];
         _fileQueue = dispatch_queue_create("com.custom.mangaglass.files", DISPATCH_QUEUE_SERIAL);
     }
     return self;
@@ -67,6 +71,20 @@ static NSError *MGCloudError(NSString *message, NSInteger code) {
                 return [a[@"name"] localizedStandardCompare:b[@"name"]];
             }];
             items = valid;
+        }
+        NSURL *manifest = [self->_offlineDirectory URLByAppendingPathComponent:[self cacheURL:folderID ?: @"" kind:@"folder"].lastPathComponent];
+        if (items) {
+            NSMutableArray *safe = [NSMutableArray array];
+            for (NSDictionary *item in items) {
+                NSMutableDictionary *copy = [NSMutableDictionary dictionary];
+                for (NSString *key in @[@"id",@"name",@"type",@"width",@"height",@"resourceKey"])
+                    if (item[key]) copy[key]=item[key];
+                [safe addObject:copy];
+            }
+            [safe writeToURL:manifest error:NULL];
+        } else {
+            NSArray *saved = [NSArray arrayWithContentsOfURL:manifest error:NULL];
+            if (saved) { items=saved; error=nil; }
         }
         dispatch_async(dispatch_get_main_queue(), ^{ completion(items, error); });
     }];
@@ -110,12 +128,31 @@ static NSError *MGCloudError(NSString *message, NSInteger code) {
         if ([manager removeItemAtURL:file error:nil]) total -= MIN(total, size.unsignedLongLongValue);
     }
 }
+- (NSURL *)offlineFile:(NSString *)fileID kind:(NSString *)kind {
+    return [_offlineDirectory URLByAppendingPathComponent:[self cacheURL:fileID kind:kind].lastPathComponent];
+}
+- (BOOL)isSavedBookItem:(NSDictionary *)item {
+    NSString *kind=item[@"type"];
+    return [@[@"image",@"pdf",@"epub"] containsObject:kind] &&
+        [[self offlineFile:item[@"id"] kind:kind] checkResourceIsReachableAndReturnError:NULL];
+}
+- (NSURLSessionDownloadTask *)saveBookItem:(NSDictionary *)item completion:(void (^)(NSURL *, NSError *))completion {
+    return [self transferFile:item[@"id"] resourceKey:item[@"resourceKey"] kind:item[@"type"] keep:YES completion:completion];
+}
 - (NSURLSessionDownloadTask *)downloadFile:(NSString *)fileID resourceKey:(NSString *)resourceKey
                                      kind:(NSString *)kind completion:(void (^)(NSURL *, NSError *))completion {
+    return [self transferFile:fileID resourceKey:resourceKey kind:kind keep:NO completion:completion];
+}
+- (NSURLSessionDownloadTask *)transferFile:(NSString *)fileID resourceKey:(NSString *)resourceKey
+                                     kind:(NSString *)kind keep:(BOOL)keep completion:(void (^)(NSURL *, NSError *))completion {
+    NSURL *offline = [self offlineFile:fileID kind:kind];
+    if ([offline checkResourceIsReachableAndReturnError:NULL]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(offline, nil); }); return nil;
+    }
     NSURL *cached = [self cacheURL:fileID kind:kind];
     NSDate *modified = nil;
     [cached getResourceValue:&modified forKey:NSURLContentModificationDateKey error:nil];
-    if (modified && -modified.timeIntervalSinceNow < 86400) {
+    if (!keep && modified && -modified.timeIntervalSinceNow < 86400) {
         dispatch_async(dispatch_get_main_queue(), ^{ completion(cached, nil); });
         return nil;
     }
@@ -127,12 +164,14 @@ static NSError *MGCloudError(NSString *message, NSInteger code) {
         NSURL *result = nil;
         // NSURLSession removes the temporary URL when this callback returns.
         // Move synchronously on our file queue, never on the UI thread.
+        NSURL *destination=keep ? offline : cached;
         if (!error && temporary) dispatch_sync(self->_fileQueue, ^{
-            [[NSFileManager defaultManager] removeItemAtURL:cached error:nil];
-            [[NSFileManager defaultManager] moveItemAtURL:temporary toURL:cached error:nil];
-            [self trimCacheKeeping:cached];
+            NSFileManager *manager=NSFileManager.defaultManager;
+            if (!keep) [manager removeItemAtURL:destination error:NULL];
+            [manager moveItemAtURL:temporary toURL:destination error:NULL];
+            if (!keep) [self trimCacheKeeping:cached];
         });
-        if (!error && [[NSFileManager defaultManager] fileExistsAtPath:cached.path]) result = cached;
+        if (!error && [[NSFileManager defaultManager] fileExistsAtPath:destination.path]) result = destination;
         else if (!error) error = MGCloudError(@"The downloaded file could not be saved.", 500);
         dispatch_async(dispatch_get_main_queue(), ^{ completion(result, error); });
     }];

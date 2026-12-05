@@ -3,6 +3,7 @@
 #import <AudioToolbox/AudioToolbox.h>
 #include <math.h>
 #include <string.h>
+#include <stdlib.h>
 
 static NSString *MGDescribePCM(const AudioStreamBasicDescription *d) {
     return [NSString stringWithFormat:@"%.0f Hz, %u ch, %u bit, %u bytes/frame, flags 0x%X",
@@ -59,16 +60,27 @@ static BOOL MGHasSignal(AVAudioPCMBuffer *pcm) {
     if (!pcm) { _failure = @"Could not allocate the audio buffer."; return; }
     pcm.frameLength = (AVAudioFrameCount)frames;
 
-    // Storage for both planes in the supported mono/stereo formats.
-    union { AudioBufferList list; unsigned char bytes[offsetof(AudioBufferList, mBuffers) + 2 * sizeof(AudioBuffer)]; } input;
+    const uint32_t flags = kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment;
+    size_t listSize = 0;
+    OSStatus status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sample, &listSize, NULL, 0,
+        NULL, NULL, flags, NULL);
+    if (status != noErr || listSize < sizeof(AudioBufferList)) {
+        _failure = [NSString stringWithFormat:@"PCM buffer sizing error %d (%@).", (int)status, MGDescribePCM(asbd)]; return;
+    }
+    AudioBufferList *input = malloc(listSize);
+    if (!input) { _failure = @"Could not allocate the input audio buffer list."; return; }
     CMBlockBufferRef retained = NULL;
-    OSStatus status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sample, NULL, &input.list,
-        sizeof(input), kCFAllocatorDefault, kCFAllocatorDefault, kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &retained);
+    status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sample, &listSize, input,
+        listSize, kCFAllocatorDefault, kCFAllocatorDefault, flags, &retained);
     if (status == noErr)
-        status = AudioConverterConvertComplexBuffer(_converter, (UInt32)frames, &input.list, pcm.mutableAudioBufferList);
+        status = AudioConverterConvertComplexBuffer(_converter, (UInt32)frames, input, pcm.mutableAudioBufferList);
+    else
+        _failure = [NSString stringWithFormat:@"PCM buffer extraction error %d (%@).", (int)status, MGDescribePCM(asbd)];
     if (retained) CFRelease(retained);
+    free(input);
     if (status != noErr) {
-        _failure = [NSString stringWithFormat:@"PCM buffer error %d (%@).", (int)status, MGDescribePCM(asbd)]; return;
+        if (!_failure) _failure = [NSString stringWithFormat:@"PCM conversion error %d (%@).", (int)status, MGDescribePCM(asbd)];
+        return;
     }
     NSError *error = nil;
     if (!_file) {
@@ -89,6 +101,46 @@ static BOOL MGHasSignal(AVAudioPCMBuffer *pcm) {
     _expectedPTS = pts + length;
     _seconds += length;
     if (MGHasSignal(pcm)) _audible += length;
-    if (_seconds > _duration + 0.5) _failure = @"Audio ran past the reported track boundary.";
+    if (_seconds > _duration + 1.0) _failure = @"Audio ran past the reported track boundary.";
+}
+- (void)appendPlanarFloat:(float *const *)channels channelCount:(int)channelCount sampleRate:(double)sampleRate frames:(size_t)frames {
+    if (_failure || _seconds >= _duration || !channels || frames == 0) return;
+    if (channelCount < 1 || channelCount > 2 || !isfinite(sampleRate) || sampleRate <= 0 || frames > 262144) {
+        _failure = @"Unsupported tap audio format.";
+        return;
+    }
+    if (_format && (_format.sampleRate != sampleRate || (int)_format.channelCount != channelCount)) {
+        _failure = @"Audio route changed during capture.";
+        return;
+    }
+    if (!_format) {
+        _format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:sampleRate channels:(AVAudioChannelCount)channelCount];
+        if (!_format) { _failure = @"Invalid capture output format."; return; }
+    }
+    AVAudioPCMBuffer *pcm = [[AVAudioPCMBuffer alloc] initWithPCMFormat:_format frameCapacity:(AVAudioFrameCount)frames];
+    if (!pcm) { _failure = @"Could not allocate capture audio buffer."; return; }
+    pcm.frameLength = (AVAudioFrameCount)frames;
+    for (int ch = 0; ch < channelCount; ch++) {
+        if (channels[ch]) memcpy(pcm.floatChannelData[ch], channels[ch], frames * sizeof(float));
+        else memset(pcm.floatChannelData[ch], 0, frames * sizeof(float));
+    }
+    NSError *error = nil;
+    if (!_file) {
+        NSNumber *freeBytes = nil;
+        [_url.URLByDeletingLastPathComponent getResourceValue:&freeBytes forKey:NSURLVolumeAvailableCapacityForImportantUsageKey error:NULL];
+        double expectedBytes = _duration * sampleRate * (double)channelCount * 2.0;
+        if (freeBytes && freeBytes.doubleValue < expectedBytes + 64000000) {
+            _failure = @"Insufficient space for this track."; return;
+        }
+        AVAudioFormat *disk = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatInt16
+            sampleRate:_format.sampleRate channels:_format.channelCount interleaved:YES];
+        _file = [[AVAudioFile alloc] initForWriting:_url settings:disk.settings commonFormat:AVAudioPCMFormatFloat32 interleaved:NO error:&error];
+        if (!_file) { _failure = error.localizedDescription ?: @"Could not create the recording."; return; }
+    }
+    if (![_file writeFromBuffer:pcm error:&error]) { _failure = error.localizedDescription ?: @"Writing audio failed."; return; }
+    double length = (double)frames / sampleRate;
+    _seconds += length;
+    if (MGHasSignal(pcm)) _audible += length;
+    if (_seconds > _duration + 1.0) _failure = @"Audio ran past the reported track boundary.";
 }
 @end

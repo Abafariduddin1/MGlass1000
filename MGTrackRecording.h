@@ -10,5 +10,6 @@
 @property(nonatomic) double seconds, duration, audible, expectedPTS;
 @property(nonatomic, copy) NSString *failure;
 - (void)append:(CMSampleBufferRef)sample;
+- (void)appendPlanarFloat:(float *const *)channels channelCount:(int)channelCount sampleRate:(double)sampleRate frames:(size_t)frames;
 @end
 
