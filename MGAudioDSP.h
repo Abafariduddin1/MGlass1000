@@ -23,6 +23,7 @@ typedef struct {
     int channels, filterCount;
     MGDSPSettings settings;
     MGBiquad filters[MG_DSP_FILTERS];
+    bool filterActive[MG_DSP_FILTERS];
     double state[MG_DSP_MAX_CHANNELS][MG_DSP_FILTERS][2];
     float preamp; // linear gain applied after filtering
     bool configured;

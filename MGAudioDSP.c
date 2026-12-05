@@ -119,30 +119,44 @@ static MGBiquad MGLowShelf(double fs, double frequency, double gain) {
     return f;
 }
 
-static int MGBuildFilters(MGBiquad *filters, double fs, MGDSPSettings settings) {
+static int MGBuildFilters(MGBiquad filters[MG_DSP_FILTERS], bool active[MG_DSP_FILTERS], double fs, MGDSPSettings settings) {
     int count = 0;
     double nyquistLimit = 0.45 * fs;
     for (int band = 0; band < MG_EQ_BANDS; band++) {
         double gain = MGPresets[settings.eq].gains[band];
         double frequency = MGBandFrequencies[band];
-        if (fabs(gain) < 0.01 || frequency >= nyquistLimit) continue;
-        filters[count++] = MGPeaking(fs, frequency, gain, MGQForBandwidth(1.0));
+        if (fabs(gain) < 0.01 || frequency >= nyquistLimit) {
+            active[band] = false;
+            memset(&filters[band], 0, sizeof(MGBiquad));
+            continue;
+        }
+        filters[band] = MGPeaking(fs, frequency, gain, MGQForBandwidth(1.0));
+        active[band] = true;
+        count++;
     }
     float frequencies[3], gains[3], bandwidths[3];
     MGDSPBassFilters(settings.bass, frequencies, gains, bandwidths);
     for (int i = 0; i < 3; i++) {
-        if (fabsf(gains[i]) < 0.01f || frequencies[i] >= nyquistLimit) continue;
-        filters[count++] = i == 0 ? MGLowShelf(fs, frequencies[i], gains[i])
-                                  : MGPeaking(fs, frequencies[i], gains[i], MGQForBandwidth(bandwidths[i]));
+        int slot = MG_EQ_BANDS + i;
+        if (fabsf(gains[i]) < 0.01f || frequencies[i] >= nyquistLimit) {
+            active[slot] = false;
+            memset(&filters[slot], 0, sizeof(MGBiquad));
+            continue;
+        }
+        filters[slot] = i == 0 ? MGLowShelf(fs, frequencies[i], gains[i])
+                               : MGPeaking(fs, frequencies[i], gains[i], MGQForBandwidth(bandwidths[i]));
+        active[slot] = true;
+        count++;
     }
     return count;
 }
 
-static double MGCascadeResponseDB(const MGBiquad *filters, int count, double fs, double frequency) {
+static double MGCascadeResponseDB(const MGBiquad filters[MG_DSP_FILTERS], const bool active[MG_DSP_FILTERS], double fs, double frequency) {
     double w = 2.0 * M_PI * frequency / fs;
     double c1 = cos(w), s1 = sin(w), c2 = cos(2 * w), s2 = sin(2 * w);
     double magnitude = 1.0;
-    for (int i = 0; i < count; i++) {
+    for (int i = 0; i < MG_DSP_FILTERS; i++) {
+        if (!active[i]) continue;
         const MGBiquad *f = &filters[i];
         double nr = f->b0 + f->b1 * c1 + f->b2 * c2, ni = -(f->b1 * s1 + f->b2 * s2);
         double dr = 1.0 + f->a1 * c1 + f->a2 * c2, di = -(f->a1 * s1 + f->a2 * s2);
@@ -153,16 +167,17 @@ static double MGCascadeResponseDB(const MGBiquad *filters, int count, double fs,
     return 20.0 * log10(magnitude > 1e-12 ? magnitude : 1e-12);
 }
 
-static float MGPreampForFilters(const MGBiquad *filters, int count, double fs) {
-    if (count == 0) return 0;
+static float MGPreampForFilters(const MGBiquad filters[MG_DSP_FILTERS], const bool active[MG_DSP_FILTERS], int activeCount, double fs) {
+    if (activeCount == 0) return 0;
     double top = fmin(20000.0, 0.45 * fs);
     double maxDB = 0;
     for (int i = 0; i < 96; i++) {
         double frequency = 20.0 * pow(top / 20.0, i / 95.0);
-        double response = MGCascadeResponseDB(filters, count, fs, frequency);
+        double response = MGCascadeResponseDB(filters, active, fs, frequency);
         if (response > maxDB) maxDB = response;
     }
-    double compensation = 0.6 * maxDB - 1.0;
+    double compensation = 0.72 * maxDB - 1.2;
+    if (compensation > 12.0) compensation = 12.0;
     return compensation > 0 ? (float)-compensation : 0.0f;
 }
 
@@ -170,8 +185,9 @@ float MGDSPPreampDB(MGDSPSettings settings, double sampleRate) {
     if (!(sampleRate > 1000)) sampleRate = 44100;
     settings = MGDSPNormalize(settings);
     MGBiquad filters[MG_DSP_FILTERS];
-    int count = MGBuildFilters(filters, sampleRate, settings);
-    return MGPreampForFilters(filters, count, sampleRate);
+    bool active[MG_DSP_FILTERS];
+    int count = MGBuildFilters(filters, active, sampleRate, settings);
+    return MGPreampForFilters(filters, active, count, sampleRate);
 }
 
 void MGDSPConfigure(MGDSP *dsp, double sampleRate, int channels, MGDSPSettings settings) {
@@ -180,16 +196,30 @@ void MGDSPConfigure(MGDSP *dsp, double sampleRate, int channels, MGDSPSettings s
     if (channels < 1) channels = 1;
     if (channels > MG_DSP_MAX_CHANNELS) channels = MG_DSP_MAX_CHANNELS;
     settings = MGDSPNormalize(settings);
-    bool layoutChanged = !dsp->configured || dsp->channels != channels || dsp->sampleRate != sampleRate;
+    bool layoutChanged = !dsp->configured || dsp->channels != channels || fabs(dsp->sampleRate - sampleRate) > 1.0;
     MGBiquad filters[MG_DSP_FILTERS];
-    int count = MGBuildFilters(filters, sampleRate, settings);
-    if (layoutChanged || count != dsp->filterCount) memset(dsp->state, 0, sizeof(dsp->state));
+    bool active[MG_DSP_FILTERS];
+    int count = MGBuildFilters(filters, active, sampleRate, settings);
+    if (layoutChanged) {
+        memset(dsp->state, 0, sizeof(dsp->state));
+    } else {
+        // Keep filter memory intact for bands that remain active; only reset newly enabled slots.
+        for (int f = 0; f < MG_DSP_FILTERS; f++) {
+            if (active[f] && !dsp->filterActive[f]) {
+                for (int ch = 0; ch < MG_DSP_MAX_CHANNELS; ch++) {
+                    dsp->state[ch][f][0] = 0;
+                    dsp->state[ch][f][1] = 0;
+                }
+            }
+        }
+    }
     memcpy(dsp->filters, filters, sizeof(filters));
+    memcpy(dsp->filterActive, active, sizeof(active));
     dsp->filterCount = count;
     dsp->sampleRate = sampleRate;
     dsp->channels = channels;
     dsp->settings = settings;
-    dsp->preamp = (float)pow(10.0, MGPreampForFilters(filters, count, sampleRate) / 20.0);
+    dsp->preamp = (float)pow(10.0, MGPreampForFilters(filters, active, count, sampleRate) / 20.0);
     dsp->configured = true;
 }
 
@@ -199,7 +229,7 @@ void MGDSPReset(MGDSP *dsp) {
 
 double MGDSPResponseDB(const MGDSP *dsp, double frequency) {
     if (!dsp || !dsp->configured) return 0;
-    return MGCascadeResponseDB(dsp->filters, dsp->filterCount, dsp->sampleRate, frequency);
+    return MGCascadeResponseDB(dsp->filters, dsp->filterActive, dsp->sampleRate, frequency);
 }
 
 float MGDSPSoftLimit(float sample) {
@@ -211,15 +241,22 @@ float MGDSPSoftLimit(float sample) {
 
 void MGDSPProcess(MGDSP *dsp, float *const *channels, size_t frames) {
     if (!dsp || !dsp->configured || !channels || dsp->filterCount == 0) return;
-    int count = dsp->filterCount;
     float preamp = dsp->preamp;
+    int activeSlots[MG_DSP_FILTERS];
+    int activeCount = 0;
+    for (int f = 0; f < MG_DSP_FILTERS; f++) {
+        if (dsp->filterActive[f]) activeSlots[activeCount++] = f;
+    }
+    if (activeCount == 0) return;
     for (int ch = 0; ch < dsp->channels; ch++) {
         float *samples = channels[ch];
         if (!samples) continue;
         double (*state)[2] = dsp->state[ch];
         for (size_t i = 0; i < frames; i++) {
             double x = samples[i];
-            for (int f = 0; f < count; f++) {
+            if (!isfinite(x)) x = 0.0;
+            for (int k = 0; k < activeCount; k++) {
+                int f = activeSlots[k];
                 const MGBiquad *q = &dsp->filters[f];
                 double y = q->b0 * x + state[f][0];
                 state[f][0] = q->b1 * x - q->a1 * y + state[f][1];
@@ -229,10 +266,11 @@ void MGDSPProcess(MGDSP *dsp, float *const *channels, size_t frames) {
             samples[i] = MGDSPSoftLimit((float)x * preamp);
         }
         // Flush denormals and recover from any non-finite state.
-        for (int f = 0; f < count; f++) {
-            for (int k = 0; k < 2; k++) {
-                double v = state[f][k];
-                if (!isfinite(v) || fabs(v) < 1e-25) state[f][k] = 0;
+        for (int k = 0; k < activeCount; k++) {
+            int f = activeSlots[k];
+            for (int j = 0; j < 2; j++) {
+                double v = state[f][j];
+                if (!isfinite(v) || fabs(v) < 1e-25) state[f][j] = 0;
             }
         }
     }

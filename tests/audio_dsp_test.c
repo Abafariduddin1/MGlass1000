@@ -126,12 +126,33 @@ static void testResampler(void) {
     MGResamplerFree(&r);
 }
 
+static void testStabilityAndNaNRecovery(void) {
+    MGDSP dsp;
+    memset(&dsp, 0, sizeof(dsp));
+    MGDSPConfigure(&dsp, 48000, 1, (MGDSPSettings){1.0f, 6.0f, 4});
+    float buf[64];
+    for (int i = 0; i < 64; i++) buf[i] = 0.25f * sinf(0.05f * (float)i);
+    buf[10] = NAN;
+    buf[11] = INFINITY;
+    float *ch[1] = {buf};
+    MGDSPProcess(&dsp, ch, 64);
+    for (int i = 0; i < 64; i++) {
+        assert(isfinite(buf[i]));
+        assert(fabsf(buf[i]) <= 1.0f);
+    }
+    // Reconfiguring bass keeps existing EQ slot state intact.
+    double prevSlot0 = dsp.state[0][0][0];
+    MGDSPConfigure(&dsp, 48000, 1, (MGDSPSettings){1.0f, 9.0f, 4});
+    assert(dsp.state[0][0][0] == prevSlot0);
+}
+
 int main(void) {
     testPresets();
     testNeutralPassthrough();
     testResponsesAndPreamp();
     testLimiterBounds();
     testResampler();
+    testStabilityAndNaNRecovery();
     puts("audio_dsp_test: ok");
     return 0;
 }

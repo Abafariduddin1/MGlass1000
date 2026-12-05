@@ -1266,7 +1266,10 @@ void MGShowPlaylistTrackEffects(UIWindow *window, NSString *track, NSString *tit
     }];
 }
 - (void)dealloc { [_task cancel]; [NSNotificationCenter.defaultCenter removeObserver:self]; }
-- (void)playbackUpdated:(NSNotification *)note { (void)note; [self.tableView reloadData]; }
+- (void)playbackUpdated:(NSNotification *)note {
+    (void)note;
+    if (!self.tableView.hasActiveDrag && !self.tableView.hasActiveDrop) [self.tableView reloadData];
+}
 - (void)updateStatus {
     _status.text = _songs.count ? nil : @"Tap + to import or tap Record to capture songs for offline play.";
     _headerCount.text = _songs.count

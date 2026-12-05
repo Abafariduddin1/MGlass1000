@@ -224,6 +224,9 @@ NSString *const MGSongPlaybackChanged = @"com.custom.mangaglass.playbackChanged"
     _speed = [AVAudioUnitVarispeed new]; _eq = [[AVAudioUnitEQ alloc] initWithNumberOfBands:MG_DSP_FILTERS];
     AudioComponentDescription limDesc = {kAudioUnitType_Effect, kAudioUnitSubType_PeakLimiter, kAudioUnitManufacturer_Apple, 0, 0};
     _limiter = [[AVAudioUnitEffect alloc] initWithAudioComponentDescription:limDesc];
+    AudioUnitSetParameter(_limiter.audioUnit, kLimiterParam_AttackTime, kAudioUnitScope_Global, 0, 0.002f, 0);
+    AudioUnitSetParameter(_limiter.audioUnit, kLimiterParam_DecayTime, kAudioUnitScope_Global, 0, 0.060f, 0);
+    AudioUnitSetParameter(_limiter.audioUnit, kLimiterParam_PreGain, kAudioUnitScope_Global, 0, 0.0f, 0);
     [_engine attachNode:_node]; [_engine attachNode:_speed]; [_engine attachNode:_eq]; [_engine attachNode:_limiter];
     AVAudioFormat *format = _file.processingFormat;
     [_engine connect:_node to:_speed format:format];

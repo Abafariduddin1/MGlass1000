@@ -81,8 +81,8 @@ static void MGWriteControl(MGDSPSettings settings, bool muted, bool bypass) {
     atomic_store_explicit(&MGControl.seq, s + 2, memory_order_release);
 }
 
-static void MGReadControl(MGDSPSettings *outSettings, bool *outMuted, bool *outBypass) {
-    for (int tries = 0; tries < 8; tries++) {
+static bool MGReadControl(MGDSPSettings *outSettings, bool *outMuted, bool *outBypass) {
+    for (int tries = 0; tries < 64; tries++) {
         uint32_t s1 = atomic_load_explicit(&MGControl.seq, memory_order_acquire);
         if (s1 & 1u) continue;
         MGDSPSettings st = MGControl.settings;
@@ -93,12 +93,10 @@ static void MGReadControl(MGDSPSettings *outSettings, bool *outMuted, bool *outB
             *outSettings = st;
             *outMuted = muted;
             *outBypass = bypass;
-            return;
+            return true;
         }
     }
-    *outSettings = (MGDSPSettings){1.0f, 0.0f, 0};
-    *outMuted = false;
-    *outBypass = true;
+    return false;
 }
 
 static bool MGFormatSupported(const AudioStreamBasicDescription *fmt, bool *outIsFloat, bool *outInterleaved) {
@@ -239,9 +237,14 @@ typedef struct MGAUTap {
     uint8_t *pullRaw;
     double pullSampleTime;
     bool pullTimeValid;
+    MGDSPSettings lastSettings;
+    bool lastMuted;
+    bool lastBypass;
+    bool hasControl;
     struct MGAUTap *next;
 } MGAUTap;
 
+static _Thread_local int MGTapRenderDepth = 0;
 static pthread_mutex_t MGAUTapLock = PTHREAD_MUTEX_INITIALIZER;
 static MGAUTap *MGAUTapList = NULL;
 
@@ -336,20 +339,24 @@ static bool MGAUTapLoadFormat(MGAUTap *tap) {
     return true;
 }
 
-static OSStatus MGTapRender(void *inRefCon,
-                            AudioUnitRenderActionFlags *ioActionFlags,
-                            const AudioTimeStamp *inTimeStamp,
-                            UInt32 inBusNumber,
-                            UInt32 inNumberFrames,
-                            AudioBufferList *ioData) {
-    MGAUTap *tap = (MGAUTap *)inRefCon;
-    if (!tap || !tap->origProc) return noErr;
-
+static OSStatus MGTapRenderInner(MGAUTap *tap,
+                                 AudioUnitRenderActionFlags *ioActionFlags,
+                                 const AudioTimeStamp *inTimeStamp,
+                                 UInt32 inBusNumber,
+                                 UInt32 inNumberFrames,
+                                 AudioBufferList *ioData) {
     atomic_store_explicit(&MGActiveBackend, 1, memory_order_relaxed);
 
-    MGDSPSettings settings;
-    bool muted = false, bypass = true;
-    MGReadControl(&settings, &muted, &bypass);
+    MGDSPSettings settings = tap->hasControl ? tap->lastSettings : (MGDSPSettings){1.0f, 0.0f, 0};
+    bool muted = tap->hasControl ? tap->lastMuted : false;
+    bool bypass = tap->hasControl ? tap->lastBypass : true;
+    if (MGReadControl(&settings, &muted, &bypass)) {
+        tap->lastSettings = settings;
+        tap->lastMuted = muted;
+        tap->lastBypass = bypass;
+        tap->hasControl = true;
+    }
+
     bool capturing = atomic_load_explicit(&MGCaptureSinkActive, memory_order_acquire);
     bool silentCapture = capturing && atomic_load_explicit(&MGCaptureMuteSpeakers, memory_order_acquire);
 
@@ -423,9 +430,9 @@ static OSStatus MGTapRender(void *inRefCon,
 
     size_t needed = MGResamplerFramesNeeded(&tap->resampler, inNumberFrames, (double)settings.rate);
     int pulls = 0;
-    while (needed > 0 && pulls < 8) {
-        size_t chunk = needed;
-        if (chunk > inNumberFrames) chunk = inNumberFrames;
+    while (needed > 0 && pulls < 3) {
+        // Always pull full inNumberFrames blocks so host render callbacks never receive irregular sizes.
+        size_t chunk = inNumberFrames;
         if (chunk > MG_TAP_SCRATCH_FRAMES) chunk = MG_TAP_SCRATCH_FRAMES;
         if (tap->resampler.count + chunk > tap->resampler.capacity) break;
 
@@ -456,6 +463,10 @@ static OSStatus MGTapRender(void *inRefCon,
             if (pulls == 0) return err;
             break;
         }
+        // If a secondary pull returns silence (decoder buffer momentarily thin), stop rather than injecting silence.
+        if (pulls > 0 && (flags & kAudioUnitRenderAction_OutputIsSilence)) {
+            break;
+        }
         tap->pullSampleTime += (double)chunk;
         if (!MGUnpackBufferList((const AudioBufferList *)&pullList, channels, chunk, isFloat, interleaved, tap->pullBuf)) {
             break;
@@ -468,7 +479,13 @@ static OSStatus MGTapRender(void *inRefCon,
 
     size_t produced = MGResamplerRead(&tap->resampler, tap->scratch, inNumberFrames, (double)settings.rate);
     if (produced < inNumberFrames) {
+        // Gentle tail fade prevents clicks if the stream genuinely ran dry.
+        size_t fade = produced < 32 ? produced : 32;
         for (int c = 0; c < channels; c++) {
+            for (size_t f = 0; f < fade; f++) {
+                float gain = (float)(fade - f) / (float)(fade + 1);
+                tap->scratch[c][produced - fade + f] *= gain;
+            }
             memset(tap->scratch[c] + produced, 0, (inNumberFrames - produced) * sizeof(float));
         }
     }
@@ -478,6 +495,23 @@ static OSStatus MGTapRender(void *inRefCon,
     return noErr;
 }
 
+static OSStatus MGTapRender(void *inRefCon,
+                            AudioUnitRenderActionFlags *ioActionFlags,
+                            const AudioTimeStamp *inTimeStamp,
+                            UInt32 inBusNumber,
+                            UInt32 inNumberFrames,
+                            AudioBufferList *ioData) {
+    MGAUTap *tap = (MGAUTap *)inRefCon;
+    if (!tap || !tap->origProc) return noErr;
+    if (MGTapRenderDepth > 0) {
+        return tap->origProc(tap->origRefCon, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, ioData);
+    }
+    MGTapRenderDepth++;
+    OSStatus err = MGTapRenderInner(tap, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, ioData);
+    MGTapRenderDepth--;
+    return err;
+}
+
 static bool MGShouldTapAudioUnit(AudioUnit unit) {
     if (!unit) return false;
     AudioComponent comp = AudioComponentInstanceGetComponent(unit);
@@ -485,9 +519,7 @@ static bool MGShouldTapAudioUnit(AudioUnit unit) {
     AudioComponentDescription desc;
     memset(&desc, 0, sizeof(desc));
     if (AudioComponentGetDescription(comp, &desc) != noErr) return false;
-    return desc.componentType == kAudioUnitType_Output ||
-           desc.componentType == kAudioUnitType_Mixer ||
-           desc.componentType == kAudioUnitType_FormatConverter;
+    return desc.componentType == kAudioUnitType_Output;
 }
 
 static OSStatus MGHookAudioUnitSetProperty(AudioUnit inUnit,
@@ -563,6 +595,13 @@ typedef struct MGAQTap {
     MGDSP dsp;
     float *scratchStorage;
     float *scratch[MG_DSP_MAX_CHANNELS];
+    MGDSPSettings lastSettings;
+    bool lastMuted;
+    bool lastBypass;
+    bool hasControl;
+    float appliedRate;
+    bool appliedTimePitchBypass;
+    bool rateInitialized;
     struct MGAQTap *next;
 } MGAQTap;
 
@@ -586,10 +625,20 @@ static void MGAQTapCallback(void *inClientData,
     if (err != noErr || !tap || !outNumberFrames || *outNumberFrames == 0) return;
 
     atomic_store_explicit(&MGActiveBackend, 2, memory_order_relaxed);
+    if (ioFlags && (*ioFlags & kAudioQueueProcessingTap_StartOfStream)) {
+        MGDSPReset(&tap->dsp);
+    }
 
-    MGDSPSettings settings;
-    bool muted = false, bypass = true;
-    MGReadControl(&settings, &muted, &bypass);
+    MGDSPSettings settings = tap->hasControl ? tap->lastSettings : (MGDSPSettings){1.0f, 0.0f, 0};
+    bool muted = tap->hasControl ? tap->lastMuted : false;
+    bool bypass = tap->hasControl ? tap->lastBypass : true;
+    if (MGReadControl(&settings, &muted, &bypass)) {
+        tap->lastSettings = settings;
+        tap->lastMuted = muted;
+        tap->lastBypass = bypass;
+        tap->hasControl = true;
+    }
+
     bool capturing = atomic_load_explicit(&MGCaptureSinkActive, memory_order_acquire);
     bool silentCapture = capturing && atomic_load_explicit(&MGCaptureMuteSpeakers, memory_order_acquire);
 
@@ -626,18 +675,31 @@ static void MGAQTapCallback(void *inClientData,
     }
 }
 
-static void MGApplyRateToAudioQueue(AudioQueueRef queue, MGDSPSettings settings, bool bypass) {
-    if (!queue) return;
-    float rate = (bypass || fabsf(settings.rate - 1.0f) < 0.001f) ? 1.0f : settings.rate;
-    float pitchCents = fabsf(rate - 1.0f) < 0.001f ? 0.0f : (1200.0f * log2f(rate));
-    AudioQueueSetParameter(queue, kAudioQueueParam_PlayRate, rate);
-    AudioQueueSetParameter(queue, kAudioQueueParam_Pitch, pitchCents);
+static void MGApplyRateToAudioQueueTap(MGAQTap *tap, MGDSPSettings settings, bool bypass) {
+    if (!tap || !tap->queue) return;
+    bool neutralRate = bypass || fabsf(settings.rate - 1.0f) < 0.001f;
+    float rate = neutralRate ? 1.0f : settings.rate;
+    bool tpBypass = neutralRate;
+    if (tap->rateInitialized && tap->appliedTimePitchBypass == tpBypass &&
+        fabsf(tap->appliedRate - rate) < 0.0005f) {
+        return;
+    }
+    if (!tap->rateInitialized || tap->appliedTimePitchBypass != tpBypass) {
+        UInt32 bypassProp = tpBypass ? 1 : 0;
+        AudioQueueSetProperty(tap->queue, kAudioQueueProperty_TimePitchBypass, &bypassProp, sizeof(bypassProp));
+        tap->appliedTimePitchBypass = tpBypass;
+    }
+    if (!tpBypass || !tap->rateInitialized || fabsf(tap->appliedRate - rate) >= 0.0005f) {
+        AudioQueueSetParameter(tap->queue, kAudioQueueParam_PlayRate, rate);
+        tap->appliedRate = rate;
+    }
+    tap->rateInitialized = true;
 }
 
 static void MGUpdateAllAudioQueues(MGDSPSettings settings, bool bypass) {
     pthread_mutex_lock(&MGAQLock);
     for (MGAQTap *cur = MGAQList; cur; cur = cur->next) {
-        MGApplyRateToAudioQueue(cur->queue, settings, bypass);
+        MGApplyRateToAudioQueueTap(cur, settings, bypass);
     }
     pthread_mutex_unlock(&MGAQLock);
 }
@@ -650,10 +712,13 @@ static void MGAQAttachTapIfNeeded(AudioQueueRef q) {
     }
     pthread_mutex_unlock(&MGAQLock);
 
+    // Enable Varispeed time-pitch (low latency, no FFT window glitches) and start bypassed at 1.0x.
     UInt32 enable = 1;
     AudioQueueSetProperty(q, kAudioQueueProperty_EnableTimePitch, &enable, sizeof(enable));
-    UInt32 algo = kAudioQueueTimePitchAlgorithm_Spectral;
+    UInt32 algo = kAudioQueueTimePitchAlgorithm_Varispeed;
     AudioQueueSetProperty(q, kAudioQueueProperty_TimePitchAlgorithm, &algo, sizeof(algo));
+    UInt32 startBypass = 1;
+    AudioQueueSetProperty(q, kAudioQueueProperty_TimePitchBypass, &startBypass, sizeof(startBypass));
 
     MGAQTap *tap = calloc(1, sizeof(MGAQTap));
     if (!tap) return;
@@ -663,6 +728,9 @@ static void MGAQAttachTapIfNeeded(AudioQueueRef q) {
         tap->scratch[c] = tap->scratchStorage + (size_t)c * MG_TAP_SCRATCH_FRAMES;
     }
     tap->queue = q;
+    tap->appliedRate = 1.0f;
+    tap->appliedTimePitchBypass = true;
+    tap->rateInitialized = true;
     UInt32 maxFrames = 0;
     AudioStreamBasicDescription procFmt;
     memset(&procFmt, 0, sizeof(procFmt));
@@ -673,10 +741,11 @@ static void MGAQAttachTapIfNeeded(AudioQueueRef q) {
         tap->next = MGAQList;
         MGAQList = tap;
         pthread_mutex_unlock(&MGAQLock);
-        MGDSPSettings settings;
+        MGDSPSettings settings = {1.0f, 0.0f, 0};
         bool muted = false, bypass = true;
-        MGReadControl(&settings, &muted, &bypass);
-        MGApplyRateToAudioQueue(q, settings, bypass);
+        if (MGReadControl(&settings, &muted, &bypass)) {
+            MGApplyRateToAudioQueueTap(tap, settings, bypass);
+        }
     } else {
         free(tap->scratchStorage);
         free(tap);
@@ -741,6 +810,10 @@ static char MGStreamChainKey;
 @property (nonatomic, strong) AVAudioUnitEffect *limiter;
 @property (nonatomic) float savedVolume;
 @property (nonatomic) BOOL volumeCaptured;
+@property (nonatomic) BOOL applied;
+@property (nonatomic) MGDSPSettings appliedSettings;
+@property (nonatomic) bool appliedMuted;
+@property (nonatomic) bool appliedBypass;
 @end
 @implementation MGStreamEngineChain
 @end
@@ -755,6 +828,10 @@ void MGStreamMarkPrivateEngine(AVAudioEngine *engine) {
 static void MGApplyToStreamEngine(AVAudioEngine *engine, MGDSPSettings settings, bool muted, bool bypass) {
     MGStreamEngineChain *chain = objc_getAssociatedObject(engine, &MGStreamChainKey);
     if (!chain) return;
+    if (chain.applied && chain.appliedMuted == muted && chain.appliedBypass == bypass &&
+        MGSettingsMatch(chain.appliedSettings, settings)) {
+        return;
+    }
     if (muted) {
         if (!chain.volumeCaptured) {
             chain.savedVolume = engine.mainMixerNode.outputVolume;
@@ -791,6 +868,10 @@ static void MGApplyToStreamEngine(AVAudioEngine *engine, MGDSPSettings settings,
     BOOL eqOff = off || (settings.eq == 0 && settings.bass < 0.05f);
     chain.eq.bypass = eqOff;
     chain.limiter.bypass = eqOff;
+    chain.appliedSettings = settings;
+    chain.appliedMuted = muted;
+    chain.appliedBypass = bypass;
+    chain.applied = YES;
 }
 
 static void MGUpdateAllStreamEngines(MGDSPSettings settings, bool muted, bool bypass) {
@@ -824,6 +905,9 @@ static MGStreamEngineChain *MGEnsureEngineChain(AVAudioEngine *engine) {
     chain.eq.bands[MG_EQ_BANDS + 2].filterType = AVAudioUnitEQFilterTypeParametric;
     AudioComponentDescription limDesc = {kAudioUnitType_Effect, kAudioUnitSubType_PeakLimiter, kAudioUnitManufacturer_Apple, 0, 0};
     chain.limiter = [[AVAudioUnitEffect alloc] initWithAudioComponentDescription:limDesc];
+    AudioUnitSetParameter(chain.limiter.audioUnit, kLimiterParam_AttackTime, kAudioUnitScope_Global, 0, 0.002f, 0);
+    AudioUnitSetParameter(chain.limiter.audioUnit, kLimiterParam_DecayTime, kAudioUnitScope_Global, 0, 0.060f, 0);
+    AudioUnitSetParameter(chain.limiter.audioUnit, kLimiterParam_PreGain, kAudioUnitScope_Global, 0, 0.0f, 0);
     [engine attachNode:chain.speed];
     [engine attachNode:chain.eq];
     [engine attachNode:chain.limiter];
@@ -859,7 +943,7 @@ static void MGSwizzledConnect3(AVAudioEngine *self, SEL _cmd, AVAudioNode *node1
             MGOrigEngineConnect3(self, _cmd, chain.eq, chain.limiter, format);
             MGOrigEngineConnect3(self, _cmd, chain.limiter, node2, format);
             atomic_store_explicit(&MGActiveBackend, 3, memory_order_relaxed);
-            MGDSPSettings settings;
+            MGDSPSettings settings = {1.0f, 0.0f, 0};
             bool muted = false, bypass = true;
             MGReadControl(&settings, &muted, &bypass);
             MGApplyToStreamEngine(self, settings, muted, bypass);
@@ -886,7 +970,7 @@ static void MGSwizzledConnect5(AVAudioEngine *self, SEL _cmd, AVAudioNode *node1
             MGOrigEngineConnect5(self, _cmd, chain.eq, chain.limiter, 0, 0, format);
             MGOrigEngineConnect5(self, _cmd, chain.limiter, node2, 0, bus2, format);
             atomic_store_explicit(&MGActiveBackend, 3, memory_order_relaxed);
-            MGDSPSettings settings;
+            MGDSPSettings settings = {1.0f, 0.0f, 0};
             bool muted = false, bypass = true;
             MGReadControl(&settings, &muted, &bypass);
             MGApplyToStreamEngine(self, settings, muted, bypass);
@@ -1146,6 +1230,11 @@ void MGPauseSpotifyPlayback(void) {
     NSString *_previewTitle;
     NSString *_previewArtist;
     NSDictionary *_previewEffects;
+    BOOL _hasSynced;
+    MGDSPSettings _lastSyncedSettings;
+    bool _lastSyncedMuted;
+    bool _lastSyncedBypass;
+    CFTimeInterval _emptyInfoSince;
 }
 
 + (instancetype)shared {
@@ -1275,7 +1364,10 @@ void MGPauseSpotifyPlayback(void) {
     NSString *identity = trackKey ?: (title.length ? [NSString stringWithFormat:@"%@|%@", title, artist] : @"");
 
     double rate = [info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
-    BOOL spotifyPlaying = (rate > 0.01) || (MGFindVisiblePauseControlInWindows() != nil);
+    BOOL spotifyPlaying = (rate > 0.01);
+    if (!spotifyPlaying && _localPlaying) {
+        spotifyPlaying = (MGFindVisiblePauseControlInWindows() != nil);
+    }
     if (spotifyPlaying) _lastSpotifyPlayingAt = CACurrentMediaTime();
 
     if (_localPlaying) {
@@ -1310,6 +1402,22 @@ void MGPauseSpotifyPlayback(void) {
     bool muted = _localPlaying ? true : false;
     bool recording = MGOfflineCapture.shared.enabled ? true : false;
 
+    // Debounce transient empty nowPlayingInfo flickers near track boundaries so effects never toggle off/on mid-song.
+    if (!recording && !trackKey.length && !title.length && !_previewEffects) {
+        CFTimeInterval now = CACurrentMediaTime();
+        if (_emptyInfoSince <= 0) _emptyInfoSince = now;
+        if (_hasSynced && (now - _emptyInfoSince) < 2.0) {
+            if (_lastSyncedMuted != muted) {
+                _lastSyncedMuted = muted;
+                MGWriteControl(_lastSyncedSettings, muted, _lastSyncedBypass);
+                MGUpdateAllStreamEngines(_lastSyncedSettings, muted, _lastSyncedBypass);
+            }
+            return;
+        }
+    } else {
+        _emptyInfoSince = 0;
+    }
+
     NSDictionary *active = nil;
     if (!recording) {
         if ([self previewMatchesTrack:trackKey title:title artist:artist]) {
@@ -1327,6 +1435,15 @@ void MGPauseSpotifyPlayback(void) {
     }
     settings = MGDSPNormalize(settings);
     bool bypass = recording || MGDSPIsNeutral(settings);
+
+    if (_hasSynced && _lastSyncedMuted == muted && _lastSyncedBypass == bypass &&
+        MGSettingsMatch(_lastSyncedSettings, settings)) {
+        return;
+    }
+    _hasSynced = YES;
+    _lastSyncedSettings = settings;
+    _lastSyncedMuted = muted;
+    _lastSyncedBypass = bypass;
 
     MGWriteControl(settings, muted, bypass);
     MGUpdateAllAudioQueues(settings, bypass);
