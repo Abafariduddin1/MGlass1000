@@ -28,25 +28,59 @@ static BOOL MGMetadataMatches(NSString *left, NSString *right) {
     if (!left.length || !right.length) return NO;
     return [left compare:right options:NSCaseInsensitiveSearch|NSWidthInsensitiveSearch]==NSOrderedSame;
 }
+static NSString *MGPrimaryArtist(NSString *artist) {
+    if (![artist isKindOfClass:NSString.class] || !artist.length) return @"";
+    NSString *trimmed = [artist stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    for (NSString *sep in @[@",", @" & ", @" · ", @" feat.", @" ft."]) {
+        NSRange r = [trimmed rangeOfString:sep options:NSCaseInsensitiveSearch];
+        if (r.location != NSNotFound && r.location > 0) {
+            trimmed = [[trimmed substringToIndex:r.location] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        }
+    }
+    return trimmed;
+}
+static BOOL MGArtistMatches(NSString *left, NSString *right) {
+    if (MGMetadataMatches(left, right)) return YES;
+    NSString *a = MGPrimaryArtist(left), *b = MGPrimaryArtist(right);
+    return a.length > 0 && b.length > 0 && MGMetadataMatches(a, b);
+}
 NSDictionary *MGTrackEffectsFor(NSString *track, NSString *title, NSString *artist) {
     NSDictionary *all=[NSUserDefaults.standardUserDefaults dictionaryForKey:MGTrackEffectsDefaults];
     NSString *identifier=MGSpotifyTrackKey(track);
-    if (identifier) return all[identifier];
-    NSDictionary *match=nil;
+    if (identifier && all[identifier]) return all[identifier];
+    if (!title.length) return nil;
+    NSDictionary *exact=nil;
+    BOOL exactAmbiguous=NO;
     for (NSDictionary *entry in all.allValues) {
         if (!MGMetadataMatches(entry[@"title"],title) || !MGMetadataMatches(entry[@"artist"],artist)) continue;
-        if (match) return nil;
-        match=entry;
+        if (exact) { exactAmbiguous=YES; break; }
+        exact=entry;
     }
-    return match;
+    if (exactAmbiguous) return nil;
+    if (exact) return exact;
+    if (!artist.length) return nil;
+    NSDictionary *primary=nil;
+    for (NSDictionary *entry in all.allValues) {
+        if (!MGMetadataMatches(entry[@"title"],title) || !MGArtistMatches(entry[@"artist"],artist)) continue;
+        if (primary) return nil;
+        primary=entry;
+    }
+    return primary;
 }
 void MGSaveTrackEffects(NSString *track, NSDictionary *song) {
+    NSString *title = [song[@"captureTitle"] isKindOfClass:NSString.class] && [song[@"captureTitle"] length]
+        ? song[@"captureTitle"] : ([song[@"title"] isKindOfClass:NSString.class] ? song[@"title"] : @"");
+    NSString *artist = [song[@"captureArtist"] isKindOfClass:NSString.class] && [song[@"captureArtist"] length]
+        ? song[@"captureArtist"] : ([song[@"artist"] isKindOfClass:NSString.class] ? song[@"artist"] : @"");
     NSString *identifier=MGSpotifyTrackKey(track);
-    if (!identifier) return;
+    if (!identifier) {
+        if (!title.length) return;
+        identifier=[NSString stringWithFormat:@"meta:%@|%@", title.lowercaseString, artist.lowercaseString];
+    }
     NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
     NSMutableDictionary *all=[[defaults dictionaryForKey:MGTrackEffectsDefaults] mutableCopy] ?: [NSMutableDictionary dictionary];
-    all[identifier]=@{@"title":song[@"captureTitle"] ?: song[@"title"] ?: @"",
-        @"artist":song[@"captureArtist"] ?: song[@"artist"] ?: @"", @"rate":song[@"rate"] ?: @1,
+    all[identifier]=@{@"title":title,
+        @"artist":artist, @"rate":song[@"rate"] ?: @1,
         @"bass":song[@"bass"] ?: @0, @"eq":song[@"eq"] ?: @0};
     [defaults setObject:all forKey:MGTrackEffectsDefaults];
     void (^notify)(void) = ^{

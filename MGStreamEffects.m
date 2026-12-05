@@ -398,7 +398,10 @@ static OSStatus MGTapRenderInner(MGAUTap *tap,
     bool isFloat = false, interleaved = false;
     if (inNumberFrames == 0 || inNumberFrames > MG_TAP_SCRATCH_FRAMES ||
         !MGAUTapLoadFormat(tap) || !MGFormatSupported(&tap->format, &isFloat, &interleaved)) {
-        return tap->origProc(tap->origRefCon, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, ioData);
+        MGTapRenderDepth--;
+        OSStatus passErr = tap->origProc(tap->origRefCon, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, ioData);
+        MGTapRenderDepth++;
+        return passErr;
     }
 
     int channels = (int)tap->format.mChannelsPerFrame;
@@ -519,7 +522,9 @@ static bool MGShouldTapAudioUnit(AudioUnit unit) {
     AudioComponentDescription desc;
     memset(&desc, 0, sizeof(desc));
     if (AudioComponentGetDescription(comp, &desc) != noErr) return false;
-    return desc.componentType == kAudioUnitType_Output;
+    return desc.componentType == kAudioUnitType_Output ||
+           desc.componentType == kAudioUnitType_Mixer ||
+           desc.componentType == kAudioUnitType_FormatConverter;
 }
 
 static OSStatus MGHookAudioUnitSetProperty(AudioUnit inUnit,
@@ -1140,6 +1145,10 @@ static UIView *MGFindSpotifyMiniPlayerView(UIWindow *window, CGFloat dockTop) {
     return nil;
 }
 
+UIView *MGSpotifyMiniPlayerView(UIWindow *window, CGFloat dockTop) {
+    return MGFindSpotifyMiniPlayerView(window, dockTop);
+}
+
 CGRect MGSpotifyMiniPlayerFrame(UIWindow *window, CGFloat dockTop) {
     if (!window) return CGRectNull;
     UIView *bar = MGFindSpotifyMiniPlayerView(window, dockTop);
@@ -1374,11 +1383,23 @@ void MGPauseSpotifyPlayback(void) {
 
 - (BOOL)previewMatchesTrack:(NSString *)track title:(NSString *)title artist:(NSString *)artist {
     if (!_previewEffects) return NO;
-    if (_previewTrack.length && track.length) return [_previewTrack isEqualToString:track];
+    if (_previewTrack.length && track.length && [_previewTrack isEqualToString:track]) return YES;
     if (_previewTitle.length && title.length &&
         [_previewTitle caseInsensitiveCompare:title] == NSOrderedSame) {
         if (!_previewArtist.length || !artist.length) return YES;
-        return [_previewArtist caseInsensitiveCompare:artist] == NSOrderedSame;
+        if ([_previewArtist caseInsensitiveCompare:artist] == NSOrderedSame) return YES;
+        NSString * (^primary)(NSString *) = ^NSString *(NSString *s) {
+            NSString *t = [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            for (NSString *sep in @[@",", @" & ", @" · ", @" feat.", @" ft."]) {
+                NSRange r = [t rangeOfString:sep options:NSCaseInsensitiveSearch];
+                if (r.location != NSNotFound && r.location > 0) {
+                    t = [[t substringToIndex:r.location] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                }
+            }
+            return t;
+        };
+        NSString *a = primary(_previewArtist), *b = primary(artist);
+        return a.length > 0 && b.length > 0 && [a caseInsensitiveCompare:b] == NSOrderedSame;
     }
     return NO;
 }

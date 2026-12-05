@@ -108,7 +108,7 @@
 #define MG_STRINGIFY_RAW(x) #x
 #define MG_STRINGIFY(x) MG_STRINGIFY_RAW(x)
 static char MGDockCoordinatorKey, MGHomeFooterKey, MGConcealedDockKey, MGTrackMenuBarKey;
-NSString *MGInstalledBuildDisplay(void) { return @"MangaGlass 3.7.0 · " @MG_STRINGIFY(MG_BUILD_SHA); }
+NSString *MGInstalledBuildDisplay(void) { return @"MangaGlass 3.8.0 · " @MG_STRINGIFY(MG_BUILD_SHA); }
 
 static void MGPlaceVersionFooter(UIScrollView *scroll) {
     UILabel *label=objc_getAssociatedObject(scroll,&MGHomeFooterKey);
@@ -158,11 +158,19 @@ static BOOL MGSpotifyWindow(UIWindow *window) {
 @property (nonatomic, weak) UIWindow *window;
 @property (nonatomic, weak) UIView *dock;
 @property (nonatomic, weak) UIView *concealedDock;
+@property (nonatomic, strong) NSMutableArray<UIView *> *concealedScrims;
 @property (nonatomic) float dockOpacity;
 @property (nonatomic) CGFloat dockAlpha;
 @property (nonatomic) BOOL dockHidden, dockAccessibilityHidden, dockInteractionEnabled;
 @property (nonatomic, strong) MGDockContainerView *dockContainer;
 @property (nonatomic, strong) UIVisualEffectView *cover, *searchSurface, *playerSurface, *popup;
+@property (nonatomic, strong) UIView *lensView;
+@property (nonatomic) BOOL nativeLens, lensDragging, lensPositioned;
+@property (nonatomic) NSInteger lensHoveredTabIndex, lastSelectedTabIndex;
+@property (nonatomic) CGPoint lensLastDragPoint;
+@property (nonatomic) CFTimeInterval lensLastDragTime;
+@property (nonatomic, strong) UILongPressGestureRecognizer *dockGesture;
+@property (nonatomic, strong) UISelectionFeedbackGenerator *haptics;
 @property (nonatomic, strong) UIButton *searchButton;
 @property (nonatomic, strong) UIView *searchHighlight;
 @property (nonatomic, strong) UIControl *menuShield;
@@ -291,6 +299,10 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     if ((self=[super init])) {
         self.appearanceDirty=YES;
         self.searchEntryIndex=NSNotFound;
+        self.lastSelectedTabIndex=-1;
+        self.lensHoveredTabIndex=-1;
+        self.concealedScrims=[NSMutableArray array];
+        self.haptics=[UISelectionFeedbackGenerator new];
         for (NSString *name in @[MGSettingsDidChangeNotification,UIAccessibilityReduceTransparencyStatusDidChangeNotification,NSProcessInfoPowerStateDidChangeNotification,UIDeviceOrientationDidChangeNotification,UIApplicationDidBecomeActiveNotification,UIApplicationWillResignActiveNotification,UIApplicationDidEnterBackgroundNotification,MGSongPlaybackChanged]) [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(changed:) name:name object:nil];
     } return self;
 }
@@ -333,7 +345,21 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     }
     return YES;
 }
+static BOOL MGContainsControl(UIView *root) {
+    NSMutableArray<UIView *> *q=[NSMutableArray arrayWithObject:root];
+    for (NSUInteger i=0; i<q.count && i<24; i++) {
+        UIView *v=q[i];
+        if ([v isKindOfClass:UIControl.class]) return YES;
+        if (q.count<24) [q addObjectsFromArray:v.subviews];
+    }
+    return NO;
+}
 - (void)restoreNativeDock {
+    for (UIView *scrim in self.concealedScrims) {
+        scrim.hidden=NO;
+        scrim.alpha=1.0;
+    }
+    [self.concealedScrims removeAllObjects];
     UIView *dock=self.concealedDock;
     if (!dock) return;
     objc_setAssociatedObject(dock,&MGConcealedDockKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -360,6 +386,228 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     dock.layer.opacity=0;
     dock.accessibilityElementsHidden=YES;
     dock.userInteractionEnabled=NO;
+
+    // Conceal Spotify's dark bottom fade scrim sitting right behind the native tab bar
+    // so colorful artwork & custom wallpaper refract brightly through our Liquid Glass dock.
+    UIView *parent=dock.superview;
+    if (parent && parent!=self.window) {
+        CGRect winBounds=self.window.bounds;
+        for (UIView *sibling in parent.subviews) {
+            if (sibling==dock || sibling.hidden || sibling.alpha<0.01) continue;
+            if ([sibling.accessibilityIdentifier hasPrefix:@"mg."]) continue;
+            NSString *lower=NSStringFromClass(sibling.class).lowercaseString;
+            if ([lower containsString:@"nowplayingbar"] || [lower containsString:@"miniplayer"] || [lower containsString:@"playerbar"]) continue;
+            CGRect r=[sibling convertRect:sibling.bounds toView:self.window];
+            if (r.size.width>=winBounds.size.width*0.65 && r.size.height>=24 && r.size.height<=190 &&
+                CGRectGetMinY(r)>=winBounds.size.height*0.72 && !MGContainsControl(sibling)) {
+                sibling.hidden=YES;
+                sibling.alpha=0;
+                if (![self.concealedScrims containsObject:sibling]) [self.concealedScrims addObject:sibling];
+            }
+        }
+    }
+}
+- (void)rebuildLiquidLens {
+    [self.lensView removeFromSuperview];
+    BOOL native=NO;
+    UIColor *restColor=[MGTextColor() colorWithAlphaComponent:0.16];
+    self.lensView=MGCreateLiquidLensView(self.cover.contentView,restColor,&native);
+    self.nativeLens=native;
+    self.lensView.accessibilityIdentifier=@"mg.dockLens";
+    self.lensView.layer.zPosition=0;
+    self.tabs.layer.zPosition=1;
+    self.lensPositioned=NO;
+    [self.cover.contentView insertSubview:self.lensView belowSubview:self.tabs];
+}
+- (CGRect)restingLensRectForButton:(MGDockButton *)button {
+    CGRect r=[button convertRect:button.bounds toView:self.cover.contentView];
+    return CGRectInset(r,2,2);
+}
+- (CGRect)liftedLensRectForButton:(MGDockButton *)button {
+    CGRect r=[self restingLensRectForButton:button];
+    return CGRectInset(r,-5,-3);
+}
+- (MGDockButton *)dockButtonAtPoint:(CGPoint)point {
+    MGDockButton *best=nil;
+    CGFloat bestDist=CGFLOAT_MAX;
+    for (MGDockButton *btn in self.tabButtons) {
+        CGRect r=[btn convertRect:btn.bounds toView:self.cover.contentView];
+        if (CGRectGetMinX(r)<=point.x && point.x<=CGRectGetMaxX(r)) return btn;
+        CGFloat d=fabs(CGRectGetMidX(r)-point.x);
+        if (d<bestDist) { bestDist=d; best=btn; }
+    }
+    return best;
+}
+- (void)applyLensRestFrame:(CGRect)rect animated:(BOOL)animated briefLift:(BOOL)briefLift {
+    if (!self.lensView || CGRectIsEmpty(rect)) return;
+    BOOL canAnimate=animated && !UIAccessibilityIsReduceMotionEnabled() && !NSProcessInfo.processInfo.isLowPowerModeEnabled;
+    if (!canAnimate) {
+        self.lensView.transform=CGAffineTransformIdentity;
+        self.lensView.bounds=CGRectMake(0,0,rect.size.width,rect.size.height);
+        self.lensView.center=CGPointMake(CGRectGetMidX(rect),CGRectGetMidY(rect));
+        if (!self.nativeLens) self.lensView.layer.cornerRadius=rect.size.height/2;
+        self.lensView.layer.zPosition=0;
+        MGSetLiquidLensLifted(self.lensView,self.nativeLens,NO,NO,nil);
+        self.lensPositioned=YES;
+        return;
+    }
+    CGPoint targetCenter=CGPointMake(CGRectGetMidX(rect),CGRectGetMidY(rect));
+    if (briefLift) {
+        CGFloat dx=targetCenter.x-self.lensView.center.x;
+        CGFloat stretchX=1.0+MIN(0.10,fabs(dx)/260.0);
+        CGFloat stretchY=1.0/sqrt(stretchX);
+        self.lensView.layer.zPosition=self.nativeLens ? 2 : 0;
+        CGRect liftedRect=CGRectInset(rect,-4,-2);
+        MGSetLiquidLensLifted(self.lensView,self.nativeLens,YES,YES,^{
+            self.lensView.bounds=CGRectMake(0,0,liftedRect.size.width,liftedRect.size.height);
+            if (!self.nativeLens) self.lensView.layer.cornerRadius=liftedRect.size.height/2;
+        });
+        [UIView animateWithDuration:0.34 delay:0 usingSpringWithDamping:0.68 initialSpringVelocity:0.35 options:UIViewAnimationOptionBeginFromCurrentState|UIViewAnimationOptionAllowUserInteraction animations:^{
+            self.lensView.center=targetCenter;
+            self.lensView.transform=CGAffineTransformMakeScale(stretchX,stretchY);
+        } completion:nil];
+        __weak typeof(self) weakSelf=self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.16*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+            typeof(self) owner=weakSelf;
+            if (!owner || owner.lensDragging) return;
+            MGSetLiquidLensLifted(owner.lensView,owner.nativeLens,NO,YES,^{
+                owner.lensView.bounds=CGRectMake(0,0,rect.size.width,rect.size.height);
+                if (!owner.nativeLens) owner.lensView.layer.cornerRadius=rect.size.height/2;
+            });
+            [UIView animateWithDuration:0.30 delay:0 usingSpringWithDamping:0.74 initialSpringVelocity:0 options:UIViewAnimationOptionBeginFromCurrentState|UIViewAnimationOptionAllowUserInteraction animations:^{
+                owner.lensView.transform=CGAffineTransformIdentity;
+            } completion:^(__unused BOOL finished){
+                if (!owner.lensDragging) owner.lensView.layer.zPosition=0;
+            }];
+        });
+    } else {
+        [UIView animateWithDuration:0.32 delay:0 usingSpringWithDamping:0.72 initialSpringVelocity:0.2 options:UIViewAnimationOptionBeginFromCurrentState|UIViewAnimationOptionAllowUserInteraction animations:^{
+            self.lensView.transform=CGAffineTransformIdentity;
+            self.lensView.bounds=CGRectMake(0,0,rect.size.width,rect.size.height);
+            self.lensView.center=targetCenter;
+            if (!self.nativeLens) self.lensView.layer.cornerRadius=rect.size.height/2;
+        } completion:nil];
+        self.lensView.layer.zPosition=0;
+    }
+    self.lensPositioned=YES;
+}
+- (void)applyTabVisualsWithActiveTag:(NSInteger)activeTag {
+    for (MGDockButton *button in self.tabButtons) {
+        NSUInteger idx=(NSUInteger)button.tag;
+        if (idx>=self.entries.count) continue;
+        BOOL active=(NSInteger)idx==activeTag;
+        UIColor *color=active ? MGAccentColor() : [MGTextColor() colorWithAlphaComponent:.90];
+        button.glyph.tintColor=color;
+        button.caption.textColor=color;
+        button.highlight.backgroundColor=UIColor.clearColor;
+    }
+}
+- (void)handleDockGesture:(UILongPressGestureRecognizer *)gesture {
+    if (!self.tabButtons.count || !self.lensView) return;
+    CGPoint pt=[gesture locationInView:self.cover.contentView];
+    CGFloat midY=CGRectGetMidY(self.cover.bounds);
+    BOOL lowPower=NSProcessInfo.processInfo.isLowPowerModeEnabled || UIAccessibilityIsReduceMotionEnabled();
+    MGDockButton *hovered=[self dockButtonAtPoint:pt];
+    switch (gesture.state) {
+        case UIGestureRecognizerStateBegan: {
+            self.lensDragging=YES;
+            self.lensLastDragPoint=pt;
+            self.lensLastDragTime=CACurrentMediaTime();
+            self.lensHoveredTabIndex=hovered ? hovered.tag : -1;
+            [self.haptics prepare];
+            if (hovered) {
+                CGRect liftedRect=lowPower ? [self restingLensRectForButton:hovered] : [self liftedLensRectForButton:hovered];
+                self.lensView.alpha=1.0;
+                if (!lowPower) self.lensView.layer.zPosition=self.nativeLens ? 2 : 0;
+                MGSetLiquidLensLifted(self.lensView,self.nativeLens,!lowPower,!lowPower,^{
+                    self.lensView.bounds=CGRectMake(0,0,liftedRect.size.width,liftedRect.size.height);
+                    if (!self.nativeLens) self.lensView.layer.cornerRadius=liftedRect.size.height/2;
+                });
+                [UIView animateWithDuration:lowPower ? 0.0 : 0.24 delay:0 usingSpringWithDamping:0.70 initialSpringVelocity:0.3 options:UIViewAnimationOptionBeginFromCurrentState|UIViewAnimationOptionAllowUserInteraction animations:^{
+                    self.lensView.center=CGPointMake(CGRectGetMidX(liftedRect),midY);
+                    self.lensView.transform=CGAffineTransformIdentity;
+                } completion:nil];
+                [self applyTabVisualsWithActiveTag:hovered.tag];
+            }
+            break;
+        }
+        case UIGestureRecognizerStateChanged: {
+            if (!self.lensDragging) break;
+            CFTimeInterval now=CACurrentMediaTime();
+            CFTimeInterval dt=MAX(0.008,now-self.lensLastDragTime);
+            CGFloat vx=(pt.x-self.lensLastDragPoint.x)/(CGFloat)dt;
+            self.lensLastDragPoint=pt;
+            self.lensLastDragTime=now;
+
+            CGFloat halfW=CGRectGetWidth(self.lensView.bounds)/2;
+            CGFloat minX=halfW+2, maxX=MAX(minX,CGRectGetWidth(self.cover.bounds)-halfW-2);
+            CGFloat clampedX=MIN(maxX,MAX(minX,pt.x));
+            CGFloat stretchX=lowPower ? 1.0 : (1.0+MIN(0.09,fabs(vx)/2600.0));
+            CGFloat stretchY=lowPower ? 1.0 : (1.0/sqrt(stretchX));
+            [UIView animateWithDuration:0.08 delay:0 options:UIViewAnimationOptionBeginFromCurrentState|UIViewAnimationOptionAllowUserInteraction|UIViewAnimationOptionCurveEaseOut animations:^{
+                self.lensView.center=CGPointMake(clampedX,midY);
+                self.lensView.transform=CGAffineTransformMakeScale(stretchX,stretchY);
+            } completion:nil];
+
+            if (hovered && hovered.tag!=self.lensHoveredTabIndex) {
+                self.lensHoveredTabIndex=hovered.tag;
+                [self.haptics selectionChanged];
+                [self applyTabVisualsWithActiveTag:hovered.tag];
+            }
+            break;
+        }
+        case UIGestureRecognizerStateEnded: {
+            self.lensDragging=NO;
+            BOOL validDrop=(hovered && fabs(pt.y-midY)<95);
+            MGDockButton *target=validDrop ? hovered : nil;
+            if (target) {
+                CGRect restRect=[self restingLensRectForButton:target];
+                MGSetLiquidLensLifted(self.lensView,self.nativeLens,NO,!lowPower,^{
+                    self.lensView.bounds=CGRectMake(0,0,restRect.size.width,restRect.size.height);
+                    if (!self.nativeLens) self.lensView.layer.cornerRadius=restRect.size.height/2;
+                });
+                [UIView animateWithDuration:lowPower ? 0.0 : 0.34 delay:0 usingSpringWithDamping:0.68 initialSpringVelocity:0.3 options:UIViewAnimationOptionBeginFromCurrentState|UIViewAnimationOptionAllowUserInteraction animations:^{
+                    self.lensView.center=CGPointMake(CGRectGetMidX(restRect),CGRectGetMidY(restRect));
+                    self.lensView.transform=CGAffineTransformIdentity;
+                } completion:^(__unused BOOL finished){
+                    if (!self.lensDragging) self.lensView.layer.zPosition=0;
+                }];
+                self.lastSelectedTabIndex=target.tag;
+                NSUInteger idx=(NSUInteger)target.tag;
+                if (idx<self.entries.count && [self.entries[idx].role isEqual:@"create"]) {
+                    [self openMenu:target];
+                } else {
+                    [self activateTab:target];
+                }
+            } else {
+                self.lensView.layer.zPosition=0;
+                MGSetLiquidLensLifted(self.lensView,self.nativeLens,NO,!lowPower,nil);
+                [self syncSelection];
+            }
+            break;
+        }
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed: {
+            self.lensDragging=NO;
+            self.lensView.layer.zPosition=0;
+            MGSetLiquidLensLifted(self.lensView,self.nativeLens,NO,!lowPower,nil);
+            [self syncSelection];
+            break;
+        }
+        default: break;
+    }
+}
+- (void)searchPressDown {
+    if (UIAccessibilityIsReduceMotionEnabled() || NSProcessInfo.processInfo.isLowPowerModeEnabled) return;
+    [self.haptics prepare];
+    [UIView animateWithDuration:0.22 delay:0 usingSpringWithDamping:0.68 initialSpringVelocity:0.4 options:UIViewAnimationOptionBeginFromCurrentState|UIViewAnimationOptionAllowUserInteraction animations:^{
+        self.searchSurface.transform=CGAffineTransformMakeScale(1.08,1.08);
+    } completion:nil];
+}
+- (void)searchPressUp {
+    [UIView animateWithDuration:0.32 delay:0 usingSpringWithDamping:0.62 initialSpringVelocity:0.3 options:UIViewAnimationOptionBeginFromCurrentState|UIViewAnimationOptionAllowUserInteraction animations:^{
+        self.searchSurface.transform=CGAffineTransformIdentity;
+    } completion:nil];
 }
 - (BOOL)placeInDock:(UIView *)dock {
     NSArray<MGDockEntry *> *entries=MGDockEntries(dock,self.window);
@@ -416,6 +664,11 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
         self.tabs=[[UIStackView alloc] initWithFrame:CGRectZero];
         self.tabs.distribution=UIStackViewDistributionFillEqually;
         [self.cover.contentView addSubview:self.tabs];
+        self.dockGesture=[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleDockGesture:)];
+        self.dockGesture.minimumPressDuration=0.0;
+        self.dockGesture.allowableMovement=CGFLOAT_MAX;
+        self.dockGesture.cancelsTouchesInView=YES;
+        [self.cover addGestureRecognizer:self.dockGesture];
         [self.dockContainer.contentView addSubview:self.cover];
     }
     if (!self.searchSurface) {
@@ -427,6 +680,8 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
         UIImageSymbolConfiguration *scfg=[UIImageSymbolConfiguration configurationWithPointSize:21 weight:UIImageSymbolWeightSemibold];
         [self.searchButton setImage:[[UIImage systemImageNamed:@"magnifyingglass" withConfiguration:scfg] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate] forState:UIControlStateNormal];
         self.searchButton.accessibilityLabel=@"Search";
+        [self.searchButton addTarget:self action:@selector(searchPressDown) forControlEvents:UIControlEventTouchDown];
+        [self.searchButton addTarget:self action:@selector(searchPressUp) forControlEvents:UIControlEventTouchUpInside|UIControlEventTouchUpOutside|UIControlEventTouchCancel];
         [self.searchButton addTarget:self action:@selector(activateTab:) forControlEvents:UIControlEventTouchUpInside];
         [self.searchSurface.contentView addSubview:self.searchHighlight];
         [self.searchSurface.contentView addSubview:self.searchButton];
@@ -437,6 +692,7 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
         [self closeMenu];
         self.entries=entries;
         self.searchEntryIndex=hasSearch ? searchIdx : NSNotFound;
+        self.lensPositioned=NO;
         for (UIView *view in self.tabs.arrangedSubviews) [view removeFromSuperview];
         NSMutableArray<MGDockButton *> *buttons=[NSMutableArray array];
         for (NSUInteger i=0;i<entries.count;i++) {
@@ -455,13 +711,14 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     self.dockContainer.frame=CGRectMake(originX,topY,totalWidth,height);
     self.cover.frame=CGRectMake(0,0,pillWidth,height);
     self.tabs.frame=CGRectInset(self.cover.bounds,5,3);
+    [self.tabs layoutIfNeeded];
     if (hasSearch) {
         self.searchSurface.frame=CGRectMake(pillWidth+gap,0,height,height);
         self.searchHighlight.frame=CGRectInset(self.searchSurface.bounds,3,3);
         self.searchHighlight.layer.cornerRadius=CGRectGetHeight(self.searchHighlight.bounds)/2;
         self.searchButton.frame=self.searchSurface.bounds;
     }
-    if (self.appearanceDirty || fabs(self.styledHeight-height)>0.5) {
+    if (self.appearanceDirty || fabs(self.styledHeight-height)>0.5 || !self.lensView) {
         // Group dock pill + Search button in one UIGlassContainerEffect GPU sampling pass
         // with spacing (4pt) < gap (10pt) so they stay crisply separated.
         self.dockContainer.effect=MGGlassContainerEffect(4.0);
@@ -470,6 +727,7 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
         self.dockContainer.clipsToBounds=NO;
         MGStyleGlassSurface(self.cover,height/2,YES,YES);
         MGStyleGlassSurface(self.searchSurface,height/2,YES,YES);
+        [self rebuildLiquidLens];
         self.styledHeight=height;
         self.appearanceDirty=NO;
     }
@@ -480,6 +738,8 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     self.button.hidden=YES;
     [self syncSelection];
     [self.window bringSubviewToFront:self.dockContainer];
+    UIView *spotifyMini=MGSpotifyMiniPlayerView(self.window,topY);
+    if (spotifyMini) MGStyleSpotifyMiniPlayer(spotifyMini);
     [self updatePlayerAbove:topY originX:originX width:totalWidth];
     [self placeMenu];
     return YES;
@@ -488,6 +748,23 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     [self.menuShield removeFromSuperview]; self.menuShield=nil;
     self.popup=nil; self.menuAnchor=nil;
     [self syncSelection];
+}
+- (void)closeMenuAnimated {
+    UIControl *shield=self.menuShield;
+    UIVisualEffectView *popup=self.popup;
+    if (!shield) return;
+    if (UIAccessibilityIsReduceMotionEnabled() || NSProcessInfo.processInfo.isLowPowerModeEnabled || !popup) {
+        [self closeMenu];
+        return;
+    }
+    self.menuShield=nil; self.popup=nil; self.menuAnchor=nil;
+    [self syncSelection];
+    [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+        popup.alpha=0;
+        popup.transform=CGAffineTransformTranslate(CGAffineTransformMakeScale(0.86,0.86),0,14);
+    } completion:^(__unused BOOL finished){
+        [shield removeFromSuperview];
+    }];
 }
 - (void)placeMenu {
     UIButton *anchor=self.menuAnchor;
@@ -498,16 +775,19 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     CGFloat x=MIN(CGRectGetMaxX(safe)-width-12,MAX(CGRectGetMinX(safe)+12,CGRectGetMidX(tab)-width/2));
     CGFloat y=MAX(CGRectGetMinY(safe)+8,CGRectGetMinY(tab)-height-10);
     self.menuShield.frame=self.window.bounds;
+    CGAffineTransform saved=self.popup.transform;
+    self.popup.transform=CGAffineTransformIdentity;
     self.popup.frame=CGRectMake(x,y,width,height);
+    self.popup.transform=saved;
     [self.window bringSubviewToFront:self.menuShield];
 }
 - (void)openMenu:(UIButton *)anchor {
-    if (self.menuShield) { [self closeMenu]; return; }
+    if (self.menuShield) { [self closeMenuAnimated]; return; }
     self.menuAnchor=anchor;
     self.menuShield=[[UIControl alloc] initWithFrame:self.window.bounds];
     self.menuShield.accessibilityIdentifier=@"mg.menuShield";
     self.menuShield.accessibilityViewIsModal=YES;
-    [self.menuShield addTarget:self action:@selector(closeMenu) forControlEvents:UIControlEventTouchUpInside];
+    [self.menuShield addTarget:self action:@selector(closeMenuAnimated) forControlEvents:UIControlEventTouchUpInside];
     self.popup=[[UIVisualEffectView alloc] initWithEffect:nil];
     MGStyleGlassSurface(self.popup,22,NO,NO);
     UIStackView *choices=[UIStackView new]; choices.axis=UILayoutConstraintAxisVertical;
@@ -524,7 +804,7 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     UIButton *dismiss=[UIButton buttonWithType:UIButtonTypeSystem];
     [dismiss setImage:[UIImage systemImageNamed:@"xmark.circle.fill"] forState:UIControlStateNormal];
     dismiss.accessibilityLabel=@"Close Manga and My Songs menu"; dismiss.tintColor=MGTextColor();
-    [dismiss addTarget:self action:@selector(closeMenu) forControlEvents:UIControlEventTouchUpInside];
+    [dismiss addTarget:self action:@selector(closeMenuAnimated) forControlEvents:UIControlEventTouchUpInside];
     choices.translatesAutoresizingMaskIntoConstraints=NO; dismiss.translatesAutoresizingMaskIntoConstraints=NO;
     UILabel *build=[UILabel new]; build.text=MGInstalledBuildDisplay();
     build.font=[UIFont preferredFontForTextStyle:UIFontTextStyleCaption2];
@@ -544,6 +824,14 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     ]];
     [self.menuShield addSubview:self.popup]; [self.window addSubview:self.menuShield];
     [self placeMenu]; [self syncSelection];
+    if (!UIAccessibilityIsReduceMotionEnabled() && !NSProcessInfo.processInfo.isLowPowerModeEnabled) {
+        self.popup.alpha=0;
+        self.popup.transform=CGAffineTransformTranslate(CGAffineTransformMakeScale(0.84,0.84),0,18);
+        [UIView animateWithDuration:0.32 delay:0 usingSpringWithDamping:0.72 initialSpringVelocity:0.4 options:UIViewAnimationOptionAllowUserInteraction animations:^{
+            self.popup.alpha=1;
+            self.popup.transform=CGAffineTransformIdentity;
+        } completion:nil];
+    }
     UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification,choices.arrangedSubviews.firstObject);
 }
 - (void)openDestination:(UIButton *)choice {
@@ -691,6 +979,7 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
     MGShowCurrentSongEffects(root);
 }
 - (void)syncSelection {
+    if (self.lensDragging) return;
     NSInteger selected=-1;
     for (NSUInteger i=0; i<self.entries.count; i++) {
         MGDockEntry *entry=self.entries[i];
@@ -698,22 +987,38 @@ static NSArray<MGDockEntry *> *MGDockEntries(UIView *dock, UIWindow *window) {
         if (entry.control && entry.control==self.lastActivated) selected=(NSInteger)i;
     }
     if (selected<0) selected=0;
-    UIColor *activeHighlight=[MGTextColor() colorWithAlphaComponent:.14];
+    UIColor *activeHighlight=[MGTextColor() colorWithAlphaComponent:.16];
+    MGDockButton *activeButton=nil;
     for (MGDockButton *button in self.tabButtons) {
         NSUInteger idx=(NSUInteger)button.tag;
         if (idx>=self.entries.count) continue;
         MGDockEntry *entry=self.entries[idx];
         BOOL isMenu=[entry.role isEqual:@"create"];
-        BOOL active=isMenu ? button==self.menuAnchor : (NSInteger)idx==selected;
+        BOOL active=isMenu ? button==self.menuAnchor : (!self.menuAnchor && (NSInteger)idx==selected);
+        if (active) activeButton=button;
         UIColor *color=active ? MGAccentColor() : [MGTextColor() colorWithAlphaComponent:.90];
         UIImage *image=MGDockIconForRole(entry.role);
         button.glyph.image=image;
         button.glyph.tintColor=color; button.caption.textColor=color;
-        button.highlight.backgroundColor=active ? activeHighlight : UIColor.clearColor;
+        button.highlight.backgroundColor=UIColor.clearColor;
         button.accessibilityTraits=UIAccessibilityTraitButton | (active ? UIAccessibilityTraitSelected : UIAccessibilityTraitNone);
     }
+    if (self.lensView) {
+        MGUpdateLiquidLensRestingColor(self.lensView,self.nativeLens,activeHighlight);
+        if (activeButton) {
+            CGRect targetRect=[self restingLensRectForButton:activeButton];
+            BOOL changed=self.lensPositioned && self.lastSelectedTabIndex>=0 && self.lastSelectedTabIndex!=activeButton.tag;
+            self.lensView.alpha=1.0;
+            [self applyLensRestFrame:targetRect animated:changed briefLift:changed];
+            self.lastSelectedTabIndex=activeButton.tag;
+        } else {
+            BOOL canAnim=!UIAccessibilityIsReduceMotionEnabled() && !NSProcessInfo.processInfo.isLowPowerModeEnabled;
+            [UIView animateWithDuration:canAnim ? 0.20 : 0.0 animations:^{ self.lensView.alpha=0.0; }];
+            self.lastSelectedTabIndex=-1;
+        }
+    }
     if (self.searchEntryIndex!=NSNotFound) {
-        BOOL searchActive=(NSInteger)self.searchEntryIndex==selected;
+        BOOL searchActive=(!self.menuAnchor && (NSInteger)self.searchEntryIndex==selected);
         self.searchButton.tintColor=searchActive ? MGAccentColor() : [MGTextColor() colorWithAlphaComponent:.92];
         self.searchHighlight.backgroundColor=searchActive ? activeHighlight : UIColor.clearColor;
         self.searchButton.accessibilityTraits=UIAccessibilityTraitButton | (searchActive ? UIAccessibilityTraitSelected : UIAccessibilityTraitNone);
@@ -1056,23 +1361,45 @@ static void MGAttachTrackMenuBar(UIViewController *controller) {
     %orig;
     MGStyleHostListSurface(self);
 }
+- (void)layoutSubviews {
+    %orig;
+    if (self.backgroundColor && self.backgroundColor!=UIColor.clearColor) MGStyleHostListSurface(self);
+}
 %end
 %hook UICollectionView
 - (void)didMoveToWindow {
     %orig;
     MGStyleHostListSurface(self);
 }
+- (void)layoutSubviews {
+    %orig;
+    if (self.backgroundColor && self.backgroundColor!=UIColor.clearColor) MGStyleHostListSurface(self);
+}
 %end
 %hook UITableViewCell
-- (void)layoutSubviews { %orig; MGUpdateOfflineRow(self); }
+- (void)layoutSubviews { %orig; MGStyleHostListSurface(self); MGUpdateOfflineRow(self); }
 - (void)prepareForReuse { MGClearOfflineRow(self); %orig; }
 - (void)didMoveToWindow {
     %orig;
     MGStyleHostListSurface(self);
 }
 %end
+%hook UITableViewHeaderFooterView
+- (void)layoutSubviews { %orig; MGStyleHostListSurface(self); }
+- (void)didMoveToWindow {
+    %orig;
+    MGStyleHostListSurface(self);
+}
+%end
+%hook UICollectionReusableView
+- (void)layoutSubviews { %orig; if (![self isKindOfClass:UICollectionViewCell.class]) MGStyleHostListSurface(self); }
+- (void)didMoveToWindow {
+    %orig;
+    if (![self isKindOfClass:UICollectionViewCell.class]) MGStyleHostListSurface(self);
+}
+%end
 %hook UICollectionViewCell
-- (void)layoutSubviews { %orig; MGUpdateOfflineRow(self); }
+- (void)layoutSubviews { %orig; MGStyleHostListSurface(self); MGUpdateOfflineRow(self); }
 - (void)prepareForReuse { MGClearOfflineRow(self); %orig; }
 - (void)didMoveToWindow {
     %orig;

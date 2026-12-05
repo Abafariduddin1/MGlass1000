@@ -19,8 +19,14 @@ void MGUpdateAllWallpaperDimming(CGFloat dim);
 void MGInstallGlass(UIView *view);
 void MGStyleHostController(UIViewController *controller);
 void MGStyleHostListSurface(UIView *view);
+void MGStyleSpotifyMiniPlayer(UIView *bar);
 void MGStyleBar(UIView *bar);
 void MGStartGlassObservers(void);
 void MGStyleButton(UIButton *button);
 void MGStyleHostControl(UIView *view);
 void MGConfigureNavigationAppearance(UINavigationController *controller);
+
+// Interactive Liquid Glass tab lens (_UILiquidLensView on iOS 26 with public fallback).
+UIView *MGCreateLiquidLensView(UIView *container, UIColor *restingColor, BOOL *outNativeLens);
+void MGSetLiquidLensLifted(UIView *lens, BOOL nativeLens, BOOL lifted, BOOL animated, void (^alongside)(void));
+void MGUpdateLiquidLensRestingColor(UIView *lens, BOOL nativeLens, UIColor *color);

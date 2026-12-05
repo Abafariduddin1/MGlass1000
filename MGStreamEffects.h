@@ -27,5 +27,6 @@ void MGStreamSetCaptureSink(MGStreamCaptureSink sink, void *ctx, BOOL muteSpeake
 // Pauses Spotify via captured MPRemoteCommand pause handler + UI Pause fallback.
 void MGPauseSpotifyPlayback(void);
 
-// Frame of Spotify's native mini-player bar in `window` coordinates, or CGRectNull.
+// Spotify's native mini-player view and frame in `window` coordinates, or nil / CGRectNull.
+UIView *MGSpotifyMiniPlayerView(UIWindow *window, CGFloat dockTop);
 CGRect MGSpotifyMiniPlayerFrame(UIWindow *window, CGFloat dockTop);

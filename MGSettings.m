@@ -19,7 +19,7 @@ static NSUserDefaults *MGDefaults(void) {
           @"singleCover": @YES, @"cropMargins": @NO, @"adaptiveFit": @YES, @"grayscale": @NO, @"sharpen": @NO,
           @"lowMemory": @NO, @"amoled": @YES, @"askBookmark": @YES, @"glass": @YES,
           @"floatingFallback": @YES, @"bookmarks": @[], @"theme":@"spotify", @"accentHex":@"1ED760",
-          @"backgroundHex":@"000000", @"textHex":@"FFFFFF", @"backgroundDim":@0.45, @"glassStyle":@"regular",
+          @"backgroundHex":@"000000", @"textHex":@"FFFFFF", @"backgroundDim":@0.45, @"glassStyle":@"clear",
           @"glassButtons":@YES, @"hostText":@YES, @"roundness":@"20", @"dockPosition":@"besideCreate",
           @"epubFontSize":@"18", @"epubFont":@"serif"}];
     });
@@ -89,7 +89,7 @@ static NSDictionary *MGChoice(NSString *key, NSString *title, NSArray *values, N
         @{@"key":@"backgroundImage", @"title":@"Custom background photo", @"kind":@"photo"},
         @{@"key":@"backgroundDim", @"title":@"Background dim", @"kind":@"slider"},
         @{@"key":@"glass", @"title":@"Glass across Spotify and Manga"},
-        MGChoice(@"glassStyle", @"Glass material", @[@"regular", @"clear"], @[@"Regular", @"Clear"]),
+        MGChoice(@"glassStyle", @"Glass material", @[@"clear", @"regular"], @[@"Clear (Liquid)", @"Frosted (Regular)"]),
         @{@"key":@"glassButtons", @"title":@"Glass buttons"}, @{@"key":@"hostText", @"title":@"Match Spotify text to theme"},
         MGChoice(@"roundness", @"Corner shape", @[@"8", @"14", @"20", @"28"], @[@"Soft", @"Rounded", @"Pill", @"Very round"]),
         @{@"key":@"copyTheme", @"title":@"Copy theme", @"kind":@"action"}, @{@"key":@"importTheme", @"title":@"Paste theme", @"kind":@"action"}],
